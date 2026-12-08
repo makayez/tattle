@@ -1,5 +1,48 @@
 # Recent Updates
 
+### The fight is not Tattle's turn: what "silent in combat" cost
+**Before**: Tattle said nothing while you fought, and the docs said it stayed quiet. Both were
+true and both were beside the point. The watch list refreshed from a timer of its own, and a
+timer callback never passes through the gate that reads "are we in combat", so a group running
+a Mythic+ key spent the whole encounter sweeping the raid's auras twice a second - in the one
+context where the client hands those reads back as refusals. That is where the LUA errors came
+from, and `/tattle status` said "no reported problems" throughout, because no module had
+failed. A timer had, and nothing was listening for a timer
+
+**Now**: Tattle is idle while you fight, not merely silent. Every timer goes through the core,
+which owns the combat gate and reports a callback that throws; the watch list goes away when
+combat starts and comes back the moment it ends - not on the next tick, on the transition.
+The two timers allowed to run mid-fight are the ones that take something away: an alert that
+was already on screen still fades out on its own, and a "Saved, now reload" notice still
+clears itself, because a promise made out of combat cannot be revoked by pulling
+
+**Also fixed**: unticking the Neural Silencer module now turns it off - it was switching off
+its alerts only, while the list stayed on your screen and kept sweeping, so `/tattle status`
+could call a live list "off". Closing the options window while repositioning the list or the
+alert now puts the demo away instead of leaving sample names on your UI. The watch list says
+`Targeting you: none we can see` when your client was told nothing, instead of the same word it
+uses when nobody is targeting you. The list can no longer name you as one of your own watchers
+after the raid re-indexes mid-fight - the beta's `you and you`, through a second door. A Life
+Grip you declined by moving now ends its own cast record, so the spell's next use is not
+announced as an interruption of the one you dodged - with its sound missing, because the
+declined cast had already spent the noise. And a probe can no longer say two people traded
+places using positions from two different casts
+
+**What that found**: three review passes over the same tree, because the first answer was
+always "that one is fine" and the next pass found the file next to it. The watch list kept a
+private copy of the raid roster, which is the shape that goes stale; it is gone, and the list
+now asks the core, which owns that answer and refreshes it on roster changes. And the suite had
+never once run on the Lua CI runs: the first `lua5.1` execution could not compile the harness at
+all, which is a missing gate wearing a green badge - so there is a `Tools/check_lua51.sh` now,
+and it fails when no 5.1 exists to ask rather than skipping. 264 checks became 359, all of them
+mutation-tested, all of them green on both interpreters
+
+**What you'll see**: a quiet addon during an encounter. The list appears when you are grouped
+and out of combat, disappears on the pull, and returns with current names the instant combat
+ends. Alerts behave as before, including fading out if you pull with one on screen. If anything
+looks wrong mid-fight, `/tattle status` now counts errors that are not inside a module, so the
+number you read there is worth something
+
 ### Two betas later: what a name in an alert is worth
 **Before**: `Donut used Swapblaster on Pancakes`, where Pancakes was whoever the caster's
 target frame pointed at when the cast began. The entry below in this file described that as

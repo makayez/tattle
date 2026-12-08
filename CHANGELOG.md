@@ -2,6 +2,280 @@
 
 All notable changes to Tattle will be documented in this file.
 
+## [0.2.0-beta.4] - 2026-12-07
+
+### Fixed
+
+- **Tattle did real work in the middle of your fight, and could throw there.** The addon has
+  always promised to be silent while you are fighting, and the promise was kept in exactly
+  one place: the event dispatcher. The watch list refreshed from a `C_Timer` ticker, and a
+  timer callback never passes through the dispatcher - so a group with the watch list on
+  spent every Mythic+ key and rated PvP match sweeping the raid's auras and rewriting the
+  list twice a second. Mid-encounter is precisely where those reads arrive as refusals, and
+  the ticker callback was not wrapped in anything, so a single line that raised produced an
+  error bag every half second for the rest of the fight and never once appeared in
+  `/tattle status` - no module had failed, so nothing was counting it. The on-screen list is
+  now hidden during combat and nothing at all is asked of the client; it is back the moment
+  combat ends, on the transition rather than on the next tick.
+  Cost of the fix: the watch list is *gone* during a fight instead of stale. That is the
+  honest state - inside a key it could not have told you anything it was allowed to say - and
+  it is what "Tattle is idle while you fight" was always meant to cover.
+- **A refused unit read could shrink the group instead of being reported as refused.**
+  `UnitExists` was called bare and tested for truthiness, so a client that refused it dropped
+  that member from the group list entirely - out of the aura sweep *and* out of the "hidden by
+  the client" count, which is how a watch list ends up quietly shorter than the raid. A member
+  whose existence is refused is now kept (so a later refusal is counted as withheld, not as
+  absent), and a group snapshot taken over a refusal is not cached: a member count that came
+  back unanswered once used to be able to freeze "just me" until the next roster change.
+- **Clicking "Reposition" could be interrupted by the alert you were repositioning.** An
+  alert already on screen kept its fade timer armed when drag mode started, so three seconds
+  into moving the box the timer fired and hid the frame under your cursor - a preview vanishing
+  mid-drag, followed by a save that wrote a position nobody was looking at. Drag mode now takes
+  the alert down first, which is also what cancels its timer.
+- **A module switched off at its own tab kept working.** The Silencers tab's "Enable module"
+  checkbox wrote the saved field and nothing else, and nothing in that module ever read the
+  field: the core consults it before delivering a cast or an alert, but the watch list is
+  repainted by the *module's own* timer, and a field write cannot reach a timer. So unticking a
+  module left its list on screen - and that list kept reading the raid's auras twice a second,
+  in every room of every instance, for a feature `/tattle status` was reporting as OFF. A module
+  now treats its own switch as part of being off: the list disappears when the box is unticked,
+  the sweep stops, and the tick is cancelled rather than left to wake up and do nothing 120
+  times a minute. The panel also tells a module when its settings changed, and the core carries
+  that hook instead of dropping it at registration. A module switched off without the panel -
+  last night's saved variables, a profile swap - now stops painting too, which is reached and
+  checked through the reposition teardown: the only way left into the draw path of a module
+  nobody is listening for.
+- **Closing the config window during "Reposition" could leave the demonstration names on
+  screen.** Both reposition previews are built to stay up until "Done Repositioning" is
+  clicked, and closing the window by its own X never left reposition mode. The watch list kept
+  the sample `Neural Silencer: Donut, Pancakes` painted over the UI permanently - it cannot
+  repaint itself while it believes a player is holding it - naming people who were never in the
+  group, and the screen alert's preview stayed up with its mouse enabled, swallowing clicks
+  inside its rectangle until somebody reopened the panel and pressed the button. Closing the
+  window now leaves reposition mode wherever it finds it, and asks before hiding anything, so a
+  warning that is genuinely on screen stays on the screen.
+- **The wearer sweep ran for a wearers line nobody drew.** The list asks the client about every
+  group member's aura to build the "wearing a silencer" line, and did it whether or not that
+  line was switched on - so a player who switched the line off was still paying five to
+  twenty-five aura reads twice a second for a table the draw function then discarded.
+- **The probe could describe a swap that never happened.** Its position samples are keyed by the
+  caster, because the probe cannot identify a cast, and only the comparison path dropped them: a
+  channel that ended without a readable stop left its start snapshot filed under that caster's
+  slot, and the next stop the probe saw for the same caster - one whose own start it had missed -
+  printed "traded places" naming a member on the strength of two moments taken from two
+  different casts. Out of a beta that is worse than a missing line, because it sends the reading
+  after a move nobody performed. Samples are now stamped with the clock reading they were taken
+  at and a comparison refuses a sample older than any channel Tattle watches could run - and
+  what the guard deliberately does *not* do is drop an interrupted cast's sample, because the
+  client sends `INTERRUPTED` and `CHANNEL_STOP` together for a backfire, in the same second.
+  Both halves are checked.
+- **Login could be ended by a client-owned helper.** Three places assumed an API exists at
+  `ADDON_LOADED`, which is before the event dispatcher opens: reading the version out of the
+  TOC, and `Settings.RegisterCanvasLayoutCategory` / `RegisterAddOnCategory` when the Interface
+  Options entry is built. An error in any of them left an addon that had its settings, answered
+  `/tattle status` with "no reported problems", and never said a word about a cast again - the
+  same class of bug as beta.2's `Settings.Close` crash, one level further up, and with much more
+  lost. All three are now asked for rather than assumed, and each login step is isolated: a
+  step that still throws costs that one feature and names itself in `/tattle status`.
+- **The watch list could name you as somebody targeting you.** It kept its own copy of the
+  group's target tokens, rebuilt on a roster event - and a roster event that arrives while you
+  are fighting is dropped by the idle gate, while the core drops *its* cache for that event
+  ahead of the gate. So the module was left holding the roster as it was before the pull. That
+  matters when the raid re-indexes during a fight (somebody disconnects and everyone above them
+  moves up): the stale copy still listed your previous index as a member, and a token in that
+  list means "ask whether `<index>target` is you" - so with raid2 now being you, a healer who
+  had self-targeted was drawn as somebody targeting them. Measured on the broken tree, the line
+  a healer reads to know whether they are about to be gripped was `Targeting you: Me and Syrup`.
+  Cost of the fix: none, and one fewer list; the core already owns that answer and already
+  invalidates it correctly, so the module's copy was a second, strictly less correct opinion.
+  Two checks hold it, including *never names you as somebody targeting you*.
+- **A client that would not answer "is that index me?" put you in the group twice.** The group
+  list tracked whether the member count, the raid flag and every `UnitExists` had answered - but
+  not `IsYou`, which is its own `UnitIsUnit` call, and `UnitIsUnit` is documented as returning
+  secret values, so "would not say" is the *ordinary* answer inside a key. A refusal was read as
+  "not me", your raid index was appended, and every group list ends with a `player` entry: one
+  list, you twice, and cached for the rest of the instance because every call that did answer,
+  answered. That is beta's `Neural Silencer: you and you` report arriving by a second route,
+  through the function that had already been fixed for the first one. `IsYou` keeps its two
+  answers (a sentence about who you are should not stall on a refusal); the roster builders ask
+  a new `IsYouAnswer`, skip you for that one sweep when it refuses, and refuse to cache what
+  they built. The same blind spot in the watcher list was the worse half: there, your own index
+  is an entry asking about your own target.
+- **`Targeting you: nobody` was printed when the client had been told nothing.** The line said
+  "nobody" both when no member was looking at you and when this client was told no group targets
+  at all - two opposite worlds, one sentence, on the one line a player reads as "I am safe".
+  The core already says, in the comment above the lookup that feeds it, that those may not share
+  a sentence; the watchers line just did not implement it, and the checkbox label's "(needs group
+  target syncing)" was carrying the whole weight. Telling them apart costs a query per member per
+  sweep, which is not a trade worth making twice a second, so the sentence changed instead: it
+  now says **"Targeting you: none we can see"**, which is true in both worlds, and the one case
+  that can be counted for free - the client *refusing* the watcher question - reads "Unknown (+2
+  hidden by the client)" the way the wearers line already does. A named member is still just a
+  name, with no hedge.
+- **A grab this addon declined to report could speak for the next cast.** A Life Grip or Rescue
+  this module heard begin and end, but did not report - your scope is "only me" and it provably
+  landed on someone else, which is the normal shape of a Priest gripping a player outside your
+  group - left its cast record armed, because the record was read and cleared *below* the scope
+  decision. Seconds later the same caster was interrupted on a cast this module never saw begin:
+  the record said "this cast already made its noise", so the message went out **without the
+  sound**, naming a person, about a cast nothing can evidence - and saying "was interrupted" for
+  a spell that had succeeded. The record is now consumed above the scope decision, so dropping a
+  landing ends the cast. Checked both ways: a dropped landing says nothing about what follows,
+  and a grab that really was cut short is still reported.
+
+### Hardened
+
+- **Timers go through the core now.** `Tattle.After` and `Tattle.NewTicker` apply the idle
+  gate and wrap the callback in the same report-a-problem pcall that module event handlers
+  already had, so a timer cannot be both ungated and unreported. One exception exists and it
+  is written out at the call site: the screen alert's fade-out runs during combat, because it
+  removes UI rather than asking the client a question. A new audit fails any shipped file
+  outside the core that reaches for `C_Timer` directly, with the usual "the audit actually
+  opened the files" half.
+- **A module can now be woken for events that arrive while the addon is idle** (`quietEvents`)
+  - which is the only way a module whose job is *putting its frame away* during combat can
+  learn that combat started. The core's own `TATTLE_IDLE_CHANGED` goes to the same list, so
+  `/tattle off` and the master checkbox put things away immediately instead of relying on a
+  tick that the switch had just stopped.
+- **`UnitInRaid`/`UnitInParty` answer with an index, not a boolean** - a rewrite that routed
+  every unit query through a boolean-only reader turned every "yes" (the number 3, not `true`)
+  into "nobody answered", and the addon stopped recognising its own group. The harness caught
+  it on the first run, which is the argument for the check existing; the three-outcome readers
+  are now split by the shape the API actually returns (`AskYesNo` for yes/no, `PlainNumber` for
+  counts, `PlainText` for names) rather than by wishful typing.
+- **Discarded events cost nothing.** `UNIT_AURA` and `UNIT_TARGET` are this addon's two
+  loudest events - a raid-wide aura burst is one event per member per change - and every one of
+  them used to pay for a group-membership test before reaching a throttle check that is a
+  `GetTime` and a subtraction. Nothing about what you see changed; 24 discarded events stopped
+  costing 24 `UnitInRaid` calls and 14 `UnitIsUnit` calls, which is the difference between a
+  sweep limit of about four a second and a burst of client traffic every time somebody's aura
+  changes. Measured, not asserted-as-obvious: a check counts the calls and fails if the cheap
+  question stops being asked first.
+- **The rest of the shipped files stopped scheduling their own work.** The spell-ID editor's
+  "Saved 3 spell ID(s)" notice was a bare `C_Timer.After`, and the timer audit only policed
+  the modules and the slash command. Both are fixed together: the editor goes through
+  `Tattle.After`, and the audit now covers `Config`, `ConfigSpellIDs` and `ScreenAlert` too,
+  because "who may schedule work around the idle gate" is not a question only modules can ask.
+- **The Swapblaster's cast window is asked for when it is read, not when the file loads.**
+  With the API captured at load, the branch for "this build has no cast-window API" could not
+  be executed by any test, and that branch decides a player-visible sentence: a channel with no
+  window to measure says the cast *ended*, rather than telling the group the griefer failed when
+  the griefer succeeded. Beta.1 shipped the wrong sentence for exactly this reason.
+- **Less surface that nothing reads.** Nine core exports no file in the repository called (one
+  of them commented "the probe and the test harness read this", which is true of neither), seven
+  locals that were assigned and never read - including the spell-ID editor's height constant,
+  which is why that box has never once had the height the constant says - one alias in the probe
+  for a function the probe does not call, and two comments moved onto the functions they actually
+  describe. The one with teeth is the lying comment: a reader who believes `Tattle.CAST_EVENTS`
+  is the probe's contract will keep it, edit it, and wonder why the probe disagrees. The
+  misplaced block sat above a phrase builder while documenting the millisecond/slack arithmetic
+  of a function fifty lines further down, in the file AGENTS.md already flags for having two cast
+  records that start identically. Nothing here changes what you see, and deleting all of it is
+  invisible to the suite - which is the point of writing it down.
+
+### Harness
+
+- **A stub that lied about the client.** `C_Timer.NewTimer` handed back a `Cancel` that did
+  nothing, while the client's `Cancel` removes a pending callback. So "this alert's fade timer
+  was taken over" was not expressible in here at all, and any check that armed an alert and ran
+  timers watched the frame get hidden anyway - which is how the reposition bug above looked
+  like an addon bug for as long as this stub stood in for the client. Handles now hold a
+  cancelled flag and `runTimers` drops a cancelled callback. Nothing that passes today depended
+  on the old behaviour (every check re-ran green), which is the reassuring half; the interesting
+  half is that no check could have told the difference either.
+- **A check that could not fail was deleted rather than kept.** It is worth asserting that a
+  protected member is asked about once per sweep instead of once per watched aura - but not in
+  this harness, and the reason is a fact about the client: the crafted and uncrafted Mk3 apply
+  one aura under one spell name, so the watched name set holds a single key and the walk has
+  nothing left to skip. Deleting the early return from the aura reader changed the cost of a
+  sweep by zero, so the equivalent-mutation is documented and the *fact* is asserted instead
+  ("both silencer IDs resolve to the one watched aura name"). If a client ever splits those
+  names, or a player types a second watched aura into the spell-ID editor, that check goes red -
+  and at that point the cost claim becomes measurable and earns a real check.
+- **The stub can refuse unit queries**, which it never could before: `refuseUnitReads()` makes
+  `UnitExists` / `UnitIsUnit` / `UnitName` / `IsInRaid` / `GetNumGroupMembers` /
+  `UnitAffectingCombat` raise the way a restricted client does. Until now the harness refused
+  aura reads and could return secret spell names, but every unit question answered
+  cooperatively - so "the sweep crashed on a refusal" had no shape to happen in. New checks
+  cover a client that refuses them mid-sweep, and all of them were mutation-tested: ten
+  mutations were run against the new checks - a module taking its `C_Timer` back, the
+  wrapper's gate deleted, the module's own quiet guard deleted, the dispatcher stopped
+  delivering `quietEvents`, `SetEnabled` not announcing itself, the alert fade losing its
+  exemption, a refusal collapsing into "no", a group snapshot cached over a refusal, a timer
+  callback neither gated nor wrapped, and the idle gate ignoring the master switch - and each
+  one is now caught by a check that names it. Two of the ten initially survived, and both
+  survived for the same reason: the counters were sampled after the transition that the check
+  was about, so the transition's own work hid the mutation.
+- **The second batch of mutations.** Eight more ran, against the checks this pass added: drag
+  mode not taking the alert down, the stub's `Cancel` reverted to a no-op, `Config` assuming the
+  Settings category API, the core's login-step isolation removed, the throttle moved back behind
+  the group test, the cast-window API captured at load again, the spell-ID editor taking
+  `C_Timer.After` back, and the aura walk continuing after a hit. Seven are caught by a check
+  that names them; the eighth is the equivalent mutation described above, and is documented as
+  one instead of counted as coverage.
+
+- **Six guards that no check reached, and now all do.** An independent reviewer ran a
+  guard-deletion sweep over this exact tree and was right about every one of them: a module's
+  own enable switch, both reposition teardowns, the numeric filter in the spell-ID box, the
+  dispatcher's per-module pcall, the watcher list cached over a refusal, the screen alert's fade
+  timer being taken over by a fresh alert, the printable-name guard in front of a watched-spell
+  key, and the wearers sweep's cost. Each has a check now and each check was mutation-tested.
+  One deletion cannot be observed and is documented rather than counted: taking the "is it being
+  dragged?" test out of the watch list's teardown changes nothing a player can see, because
+  leaving reposition mode outside a drag re-paints what was already there - while the same test
+  on the *alert* side, where an unconditional teardown really would take a live warning off the
+  screen, is checked.
+- **Cost checks need a live baseline in the same scenario.** The reviewer's first version of the
+  wearers-line cost check passed, and passed because a scenario before it had left a frame in
+  reposition mode, which turns every later refresh into a no-op. That is the harness's own
+  "state is stickier than it looks" rule biting inside a single file, and it is the same reason
+  the throttle checks sample their counters first: assert the feature works, immediately before
+  asserting that switching half of it off costs nothing.
+- **A mutation runner has to prove the mutation landed.** Two "no check catches this" results
+  this round came from an anchor that spanned a line break and matched nothing: a mutation that
+  silently fails to apply is the most misleading kind of green there is. The runner now counts
+  matches and refuses to run the suite unless the edit landed exactly once - and both phantom
+  results turned out to be already covered.
+
+- **Three of this round's findings were wrong, and the corrections are the useful part.** The
+  stale-copy bug was real but its symptom was guessed: the claim was "prints nobody or someone",
+  the measurement was `Targeting you: Me and Syrup`, and the difference matters because the shape
+  that reproduces is *your own index moving*, not the watcher changing - the first version of the
+  scenario passed against the broken tree and would have been filed as a false alarm. The claim
+  that `WatcherNames`' "ask the core" path was unreachable was false: no *shipped* caller used it,
+  but this file has called it directly ever since it was written to catch a different bug, which
+  is also why deleting the module's copy is safe rather than hopeful. And two `type()` guards that
+  "no check can see" are equivalents in here, not gaps: a secret spell name in this harness is a
+  proxy whose `== nil` answers the same way `type() == "nil"` does, so no check could tell them
+  apart even in principle - which is a fact to record, not a check to write.
+- **A mutation runner has to prove its anchor is not a substring of a longer line.** "Delete the
+  two `if exists == nil then answered = false end` lines in `GroupTargetEntries`" matched *four*
+  times: the same statement appears in two functions at 12 spaces of indentation and two at 16,
+  and the 12-space pattern is a substring of the 16-space line. The runner's count assertion caught
+  it by refusing to run; without it, a mutation that hit four guards would have been reported as
+  coverage for one. Anchor on the newline, count the matches, refuse to run on a mismatch - the
+  same lesson as last round's anchor that spanned a line break and matched zero.
+- **A reviewer's proposed fix is a hypothesis about the code, not a patch.** The fix written for
+  the double-`you` bug was to test `you == nil` on `IsYou` - and `IsYou` cannot answer `nil`: it
+  runs through `IsSameUnit`, which ends in `== true`, the exact three-outcome collapse this file
+  has been bitten by four times, sitting one call upstream of the guard being fixed. The check went
+  red on the *fixed* tree, which is the only reason anybody noticed. Written into the fix: `x ==
+  true` collapses refused/no/yes just as `x and x or nil` does, and a caller that needs three
+  answers has to go to the reader that can express three answers.
+
+- **The suite had never once run on the Lua that CI runs.** Every count quoted in this file came
+  from a newer interpreter on a dev box, and the first time this tree was compiled with `lua5.1`
+  it did not compile at all: `main function has more than 200 local variables`, because the harness
+  keeps every scenario in the main chunk and 5.1 enforces a cap that 5.4/5.5 lift. Nothing about
+  the addon was wrong — the *gate* was missing, and a missing gate looks exactly like a passing
+  one, right up to the moment you tag a release with it. Fixed by promoting scenario scratch values
+  to globals (the convention this file's counters already followed) and by adding
+  `Tools/check_lua51.sh`: it compiles every shipped file on 5.1, runs the suite on both floors, and
+  **fails when no 5.1 exists to ask** instead of skipping. "I could not run it" is not a green.
+
+264 checks became 359, and for the first time in this release cycle all 359 ran on both
+interpreters CI uses — Lua 5.1.5, the client's floor, and 5.5.1.
+
 ## [0.2.0-beta.3] - 2026-11-23
 
 ### Fixed
