@@ -15,7 +15,9 @@ I've created a modular World of Warcraft addon called "Tattle" that alerts when 
 
 2. **Core.lua** - Main addon framework
    - Module registration system
-   - Event handling (combat log, addon events)
+   - One event frame for `UNIT_SPELLCAST_*`, `UNIT_AURA`, `UNIT_TARGET`, group and combat
+     events (`COMBAT_LOG_EVENT_UNFILTERED` was removed in 12.0.0, so there is no combat-log
+     path to subscribe to)
    - Alert system with multiple output methods
    - Settings management
    - Slash commands
@@ -30,7 +32,8 @@ I've created a modular World of Warcraft addon called "Tattle" that alerts when 
    - Integration with WoW settings panel
 
 4. **Modules/Swapblaster.lua** - First detection module
-   - Detects Swapblaster toy usage via combat log
+   - Detects Swapblaster toy usage from `UNIT_SPELLCAST_CHANNEL_START` / `_STOP` / `_INTERRUPT`
+     (the channeled toy never fires `_SUCCEEDED`)
    - Tracks cast start, success, and cancellation
    - Attempts to identify target
    - Performance optimizations (name caching, localized globals)
@@ -57,7 +60,7 @@ Multiple alert methods (all configurable):
 
 Modular architecture allows easy addition of new detection modules:
 - Modules register themselves with core
-- Subscribe to combat log or other events
+- Subscribe to unit cast / aura / target events (no combat log: it is gone from 12.x)
 - Provide detection logic
 - Send alerts through unified system
 
@@ -297,7 +300,8 @@ tattle/
 
 - Localized globals for performance
 - Error handling with pcall
-- Efficient combat log filtering
+- One event frame, one cast-event filter, and a cheap question first: throttled before
+  anything that costs a client call
 - Modular, maintainable architecture
 - Single source of truth for version
 - Clean separation of concerns

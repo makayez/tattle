@@ -3,10 +3,22 @@
 A stub WoW client so Tattle can be smoke-tested without the game.
 
 Usage:
-    lua Tests/wow_stub.lua            # from the addon folder
+    lua5.1 Tests/wow_stub.lua         # what CI runs - the client's Lua, and the real floor
+    lua Tests/wow_stub.lua            # any interpreter, from the addon folder
     lua Tests/wow_stub.lua /path/to/tattle
 
 Exit code 0 = all checks passed, 1 = at least one failed.
+
+Lua 5.1 is the floor, and it is a *compile* floor. 5.1 refuses to compile one function
+holding more than 200 live locals, and every scenario in this file lives in one function:
+the main chunk. A newer interpreter (5.4/5.5 on a dev box) lifts that cap, so a check added
+near the end of this file compiles and passes on the machine that wrote it and fails CI
+without running a single check - which is how this file's newest sections reached the tag
+boundary still uncompiled on the floor CI actually uses. When it happens, promote a
+scenario scratch value from `local X` to `X`; a global costs this file nothing it was using
+a local for, and the counters further down are globals for exactly that reason.
+`Tools/check_lua51.sh` runs both floors, and it fails loudly rather than quietly skipping
+when no 5.1 exists to ask.
 
 It loads the files in TOC order, dispatches ADDON_LOADED, drives the slash
 commands and simulated casts, builds the config panel, and asserts behaviour
@@ -189,7 +201,20 @@ do
         f.UnregisterEvent = function() end
 
         f.Show = function() f._shown = true end
-        f.Hide = function() f._shown = false end
+        -- The client runs a frame's OnHide when the frame goes away, whoever asked for it - a
+        -- panel template's own X button, for instance. A stub that only cleared a flag could
+        -- not express the bug that lives there: Tattle's config panel leaves "reposition"
+        -- mode from OnHide, and closing the window by its X used to skip that teardown and
+        -- leave a preview frame painted over the UI. Without this the harness could neither
+        -- reproduce that nor notice the OnHide being deleted.
+        f.Hide = function()
+            local wasShown = f._shown
+            f._shown = false
+            if wasShown then
+                local script = f._scripts.OnHide
+                if script then script(f) end
+            end
+        end
         f.IsShown = function() return f._shown end
         f.IsVisible = function() return f._shown end
 
@@ -254,10 +279,19 @@ UIParent = newFrame("Frame", "UIParent")
 GameTooltip = newFrame("GameTooltip", UIParent)
 
 C_Timer = {
-    After = function(_, fn) table.insert(timers, fn) end,
+    -- One-shot handles hold the callback and a `cancelled` flag, and `Cancel` sets it.
+    -- The handle used to be `{ Cancel = function() end }`, which is a client API stubbed as
+    -- something the client does not do: cancelling a pending one-shot *removes* it. With a
+    -- no-op Cancel the harness could not express "the alert's fade timer was taken over"
+    -- at all -- every check that armed an alert and then ran timers hid the frame, which is
+    -- how a reposition preview being hidden by a leftover alert timer looked like an addon
+    -- bug for as long as the stub stood in for the client.
+    After = function(_, fn) table.insert(timers, { fn = fn }) end,
     NewTimer = function(_, fn)
-        table.insert(timers, fn)
-        return { Cancel = function() end }
+        local handle = { fn = fn, cancelled = false }
+        handle.Cancel = function() handle.cancelled = true end
+        table.insert(timers, handle)
+        return handle
     end,
     -- Tickers are recorded rather than fired: a check that wants a sweep calls
     -- fireTickers(), and a check about switching the display off can see that
@@ -298,10 +332,14 @@ end
 local function runTimers()
     local pending = timers
     timers = {}
-    for _, fn in ipairs(pending) do
-        local ok, err = pcall(fn)
-        if not ok then
-            callbackErrors[#callbackErrors + 1] = "C_Timer.After: " .. tostring(err)
+    for _, entry in ipairs(pending) do
+        -- Dropped rather than called when cancelled, which is what the client's Cancel does
+        -- to a callback that has not run yet.
+        if not entry.cancelled then
+            local ok, err = pcall(entry.fn)
+            if not ok then
+                callbackErrors[#callbackErrors + 1] = "C_Timer.After: " .. tostring(err)
+            end
         end
     end
 end
@@ -751,6 +789,68 @@ UnitInParty = function(unit)
     return nil
 end
 
+-- Which unit queries the stub refuses, by name. Empty means "the client answers every
+-- question", which is the shape of an open-world afternoon -- and the shape that leaves a
+-- whole class of mid-encounter crash untestable, because restricted content refuses reads
+-- and this file's own rule is to stub the client's *rules*, not just its call list.
+--
+-- The unit-family APIs used to be the gap: `refuseAuraReads` existed and `C_Spell` could
+-- hand back secrets, but `UnitExists` / `UnitIsUnit` / `UnitName` never said no to
+-- anything, so a sweep that crashed on a refusal in someone's key was green in here.
+--
+-- These three are globals, unlike most of the helpers in this file: the main chunk sits at
+-- Lua 5.1's 200-live-locals ceiling, and past it 5.1 will not compile the file at all (the
+-- header explains the mechanics; Tools/check_lua51.sh is the gate). The counters above
+-- (auraLookups, unitExistsCalls, chatSendAttempts) are globals for the same reason.
+-- Counted per API, so "this discarded event asked the client nothing" can be said about a
+-- query that is not UnitExists or UnitIsUnit -- `UnitInRaid` being the one a raid path asks
+-- first, and the one a discarded UNIT_AURA used to spend a call on before the throttle got
+-- to it. Incremented in the refusal wrapper below, which every one of these APIs now goes
+-- through, so the count cannot miss a path.
+unitApiCalls = {}
+local function resetUnitApiCalls()
+    table.wipe(unitApiCalls)
+end
+local function unitApiCallCount(name)
+    return unitApiCalls[name] or 0
+end
+
+refusedUnitApis = {}
+
+function refuseUnitReads(...)
+    local named = { ... }
+    local REFUSABLE = { "UnitExists", "UnitIsUnit", "UnitInRaid", "UnitInParty", "UnitName",
+                        "IsInRaid", "GetNumGroupMembers", "UnitAffectingCombat" }
+    table.wipe(refusedUnitApis)
+    if #named == 0 then
+        for _, name in ipairs(REFUSABLE) do refusedUnitApis[name] = true end
+    else
+        for _, name in ipairs(named) do refusedUnitApis[name] = true end
+    end
+end
+
+function allowUnitReads()
+    table.wipe(refusedUnitApis)
+end
+
+do
+    -- Wrapped rather than rewritten so the answers below stay the ones the group model
+    -- produces; the wrapper only ever adds the refusal. Replacing the global is also what
+    -- lets it work: every one of these is asked for at the call site by the addon, which
+    -- is the same reason a check can take an API away entirely and watch the answers change.
+    for _, name in ipairs({ "UnitExists", "UnitIsUnit", "UnitInRaid", "UnitInParty", "UnitName",
+                            "IsInRaid", "GetNumGroupMembers", "UnitAffectingCombat" }) do
+        local original = _G[name]
+        _G[name] = function(...)
+            unitApiCalls[name] = (unitApiCalls[name] or 0) + 1
+            if refusedUnitApis[name] then
+                error("attempt to access a secret value while execution tainted by 'Tattle'", 0)
+            end
+            return original(...)
+        end
+    end
+end
+
 -- ============================================================================
 -- Spell / aura state (spell IDs verified against the live 12.1.5 database)
 -- ============================================================================
@@ -1062,6 +1162,7 @@ local function resetWorld()
     setGroup({ raid = true })
     setCombatUnits()
     clearAuras()
+    allowUnitReads()
     for token in pairs(targets) do targets[token] = nil end
     for token in pairs(positions) do positions[token] = nil end
     for token in pairs(spellTargets) do spellTargets[token] = nil end
@@ -3416,6 +3517,46 @@ check("an alert with the screen warning on puts that message on screen",
 runTimers()
 check("and the frame hides itself when the display duration is up",
     screenFrame ~= nil and not screenFrame:IsShown())
+-- An alert that already on screen when the pull arrives still has to fade out. Its hide
+-- timer is the one callback in this addon that runs while Tattle is idle, because it takes
+-- UI away rather than asking the client a question. Gate it -- which is the default, and
+-- why the call site has to say otherwise -- and the last warning before the fight sits over
+-- somebody’s boss frames until the combat ends.
+--
+-- Driven through ScreenAlert directly rather than a cast event: this check is about the
+-- frame and its timer, and a cast would drag the modules 8-second cast records -- and a
+-- clock advance -- into a scenario that has nothing to do with them.
+Tattle.ScreenAlert:Show("Pancakes is casting Swapblaster")
+fadingFrame = findFrameByName("TattleScreenAlertFrame")
+wasUpBeforeThePull = fadingFrame ~= nil and fadingFrame:IsShown()
+setCombatUnits("player")
+dispatch("PLAYER_REGEN_DISABLED")
+runTimers()
+check("an alert that was already up fades out even though the fight has started",
+    wasUpBeforeThePull and fadingFrame ~= nil and not fadingFrame:IsShown(),
+    "was shown before the pull: " .. tostring(wasUpBeforeThePull))
+setCombatUnits()
+dispatch("PLAYER_REGEN_ENABLED")
+-- The other thing the alert's fade timer can do to a player: outlive the thing it was armed
+-- for. An alert on screen when "Reposition" is clicked kept its timer, which then fired three
+-- seconds later and hid the drag preview under the cursor -- and `StopMovingOrSizing` on a
+-- frame that has just vanished saves a position nobody was looking at. The baseline is the
+-- alert being up first, so "still up after the timers ran" is a claim about the timer and not
+-- about a frame that was never shown.
+Tattle.ScreenAlert:Show("Pancakes is casting Swapblaster")
+draggingFrame = findFrameByName("TattleScreenAlertFrame")
+local upBeforeReposition = draggingFrame ~= nil and draggingFrame:IsShown()
+attempt(Tattle.ScreenAlert.EnableDragMode, Tattle.ScreenAlert)
+advanceClock(6)          -- past the 3 s fade the alert armed when it was shown
+runTimers()
+check("repositioning the alert does not leave its fade timer armed",
+    upBeforeReposition and draggingFrame ~= nil and draggingFrame:IsShown(),
+    "the reposition preview was hidden by a leftover alert timer")
+attempt(Tattle.ScreenAlert.DisableDragMode, Tattle.ScreenAlert)
+check("and leaving reposition mode puts the frame away again",
+    draggingFrame ~= nil and not draggingFrame:IsShown())
+
+
 
 -- The negative half, with a baseline: the frame has to have been *up* just before for
 -- "it is not up now" to mean anything. A check that only ever inspects a frame nobody
@@ -3620,6 +3761,254 @@ check("the Mk3 aura ID counts too, and still says nothing",
         and #sentMessages == 0,
     watch and watch.text:GetText())
 
+-- ----------------------------------------------------------------------------
+-- The watch list and a fight.
+--
+-- Tattle is idle during combat. Not degraded, not best-effort: idle. Whatever it could
+-- show was gathered before the pull, and whatever it could ask will be refused, so the
+-- list is put away and nothing is asked of the client at all.
+--
+-- This is the shape the first live report of this bug came in as. The list refreshed from
+-- a C_Timer ticker, and the core's "nothing while you fight" gate lived in the event
+-- dispatcher -- a timer callback never passes through the dispatcher, so a beta.3 install
+-- swept a raid's auras twice a second through an entire Mythic+ key, in the one context
+-- where those reads arrive as refusals, from a callback nothing wrapped in pcall. Which is
+-- exactly what "Tattle threw LUA errors mid-encounter" is, with nothing in /tattle status
+-- to show for it because no module ever failed.
+-- ----------------------------------------------------------------------------
+
+do
+    (function()
+        resetWorld()
+        clearAuras()
+        silenceWho("Donut")
+        silSettings.display.showList = true
+        silSettings.display.showWatchers = true
+        attempt(Tattle.Silencer.OptionsChanged, Tattle.Silencer)
+        setClock(9000)
+        fireTickers()
+        -- The baseline the halves below need: "it is not shown" has to be a claim about a
+        -- fight, not about a list nobody ever drew.
+        check("the list is drawn and visible before the pull",
+            watch ~= nil and watch:IsShown()
+                and (watch.text:GetText() or ""):find("Donut", 1, true) ~= nil,
+            watch and watch.text:GetText() or "no frame")
+
+        -- Counted from *before* the transition: the moment a pull starts is when a module is
+        -- woken by PLAYER_REGEN_DISABLED and told to go quiet, and a guard that lets that hook
+        -- sweep the raid would be invisible to a window that opened afterwards. This snapshot
+        -- spans the transition, two ticks, and three events -- the whole "you just pulled"
+        -- second, which is the second the report was about.
+        refuseAuraReads()              -- what a sweep meets inside a key
+        local aurasF, isUnitF, existsF, namesF =
+            auraLookups, unitIsUnitCalls, unitExistsCalls, spellNameLookups
+        setCombatUnits("player")
+        dispatch("PLAYER_REGEN_DISABLED")
+        check("the watch list is put away the moment you start fighting",
+            watch ~= nil and not watch:IsShown(), watch and watch.text:GetText())
+
+        table.wipe(sentMessages)
+        setClock(9010)
+        fireTickers()
+        setClock(9020)
+        fireTickers()
+        dispatch("UNIT_AURA", "raid1")
+        dispatch("UNIT_TARGET", "raid2")
+        dispatch("GROUP_ROSTER_UPDATE", "player")
+        runTimers()
+        fireTickers()
+        check("a fight asks the client nothing: no aura read, no unit query, no spell name",
+            auraLookups == aurasF and unitIsUnitCalls == isUnitF
+                and unitExistsCalls == existsF and spellNameLookups == namesF,
+            "mid-fight: " .. (auraLookups - aurasF) .. " aura reads, "
+                .. (unitIsUnitCalls - isUnitF) .. " UnitIsUnit, "
+                .. (unitExistsCalls - existsF) .. " UnitExists, "
+                .. (spellNameLookups - namesF) .. " spell names")
+        check("and the fight is not spent redrawing a list nobody can see",
+            watch ~= nil and not watch:IsShown(), "the list was shown during combat")
+        check("and a fight announces nothing from the watch list",
+            #sentMessages == 0, messageLog())
+
+        -- A gate that only ever closes is indistinguishable from a dead feature, and every
+        -- other check in this section runs out of combat. The list comes back on the
+        -- transition itself rather than on the next tick: the core dispatches a module's
+        -- `quietEvents` ahead of its own gates, which is the only way a gated module can learn
+        -- that it is allowed to paint again.
+        setCombatUnits()
+        clearAuras()
+        silenceWho("Donut")
+        dispatch("PLAYER_REGEN_ENABLED")
+        check("the list is back when the fight ends, without waiting for a tick",
+            watch ~= nil and watch:IsShown(), watch and watch.text:GetText())
+        check("and it names the protected member again",
+            watch ~= nil and (watch.text:GetText() or ""):find("Neural Silencer: Donut", 1, true) ~= nil,
+            watch and watch.text:GetText())
+    end)()
+end
+
+-- Moving the master switch has to put the list away right now. It used to work by
+-- accident: the ticker kept running while the addon was off and one of its ticks hid the
+-- frame. The ticker is gated now, so the switch itself has to say so -- which is what
+-- Tattle.SetEnabled and the core's own TATTLE_IDLE_CHANGED event are for.
+do
+    (function()
+        -- Same shape as above: the switch itself wakes the module, so the count is taken
+        -- before it moves.
+        local readsWhileOff = auraLookups
+        callSlash("off")
+        check("/tattle off puts the list away without waiting for a tick",
+            watch ~= nil and not watch:IsShown(), watch and watch.text:GetText())
+        setClock(9060)
+        fireTickers()
+        runTimers()
+        check("and an addon that is switched off asks nothing on a tick",
+            auraLookups == readsWhileOff, (auraLookups - readsWhileOff) .. " aura reads while off")
+        callSlash("on")
+        check("and /tattle on brings the list back",
+            watch ~= nil and watch:IsShown(), watch and watch.text:GetText())
+    end)()
+end
+
+-- The gate inside the wrapper, pinned on its own. The checks above would still pass with
+-- Tattle.NewTicker's gate deleted, because Silencer:Refresh guards itself too -- two
+-- guards that answer the same way are one check that measures nothing, which is this file's
+-- own rule. So here is a timer with no module behind it, doing one countable thing, and the
+-- exception beside it: a callback that removes UI rather than asking a question is allowed
+-- through, and the two must not be able to trade places.
+do
+    (function()
+        resetWorld()
+        gatedTicks, exemptTicks = 0, 0
+        gatedTicker = Tattle.NewTicker(0.5, function() gatedTicks = gatedTicks + 1 end)
+        exemptTicker = Tattle.NewTicker(0.5, function() exemptTicks = exemptTicks + 1 end,
+            { mustRunWhileQuiet = true })
+        check("both timers are built", gatedTicker ~= nil and exemptTicker ~= nil)
+
+        setClock(9100)
+        fireTickers()
+        check("out of combat a gated timer runs", gatedTicks == 1 and exemptTicks == 1,
+            "gated " .. gatedTicks .. ", exempt " .. exemptTicks)
+
+        setCombatUnits("player")
+        dispatch("PLAYER_REGEN_DISABLED")
+        setClock(9110)
+        fireTickers()
+        setClock(9120)
+        fireTickers()
+        check("during a fight the gated timer does not run at all", gatedTicks == 1,
+            "it ran " .. (gatedTicks - 1) .. " extra time(s) mid-fight")
+        check("and the mustRunWhileQuiet exception still does -- it is the alert fading, not working",
+            exemptTicks >= 2, "exempt ticks: " .. exemptTicks)
+
+        setCombatUnits()
+        dispatch("PLAYER_REGEN_ENABLED")
+        setClock(9130)
+        fireTickers()
+        check("and the gated timer resumes when the fight ends", gatedTicks == 2,
+            "gated ticks after combat: " .. gatedTicks)
+        gatedTicker:Cancel()
+        exemptTicker:Cancel()
+    end)()
+end
+
+-- A timer callback that throws has to become a counted problem, not an error bag every
+-- interval: the client catches an error in a timer callback, shows it, and keeps the timer
+-- armed, so one bad line in a sweep is a hundred popups before the wipe.
+do
+    (function()
+        local noisy = Tattle.NewTicker(0.5, function() error("the test ticker refuses to run") end)
+        check("Tattle.NewTicker hands back a real, cancellable ticker",
+            noisy ~= nil and type(noisy.Cancel) == "function")
+        fireTickers()
+        check("a timer callback that throws is reported by the addon, not by the error bag",
+            Tattle.SessionProblems()["a Tattle timer callback failed"] ~= nil and #callbackErrors == 0,
+            "callbackErrors: " .. #callbackErrors)
+        local reported = Tattle.SessionProblems()["a Tattle timer callback failed"]
+        local reportedBefore = reported.count
+        noisy:Cancel()
+        fireTickers()
+        check("and a cancelled ticker stops throwing, so the count stops growing",
+            Tattle.SessionProblems()["a Tattle timer callback failed"].count == reportedBefore,
+            "count grew to " .. Tattle.SessionProblems()["a Tattle timer callback failed"].count)
+    end)()
+end
+
+-- Restricted content refuses *unit* reads, not only aura reads. Until now this stub could
+-- not refuse them -- `refuseAuraReads` existed, `C_Spell` could hand back a secret, and
+-- `UnitExists`/`UnitIsUnit`/`UnitName` never said no to anything, so a sweep that crashed
+-- on a refusal in someone's key was green in here. Which is the whole "stub the client's
+-- rules, not the call" rule, unpaid.
+do
+    (function()
+        resetWorld()
+        setGroup({ raid = true, count = 5, selfIndex = 4 })
+        clearAuras()
+        silenceWho("Donut")
+        silSettings.display.showList = true
+        attempt(Tattle.Silencer.OptionsChanged, Tattle.Silencer)
+        setClock(9200)
+        fireTickers()
+        check("baseline: the sweep reads the group before the client starts refusing",
+            watch ~= nil and (watch.text:GetText() or ""):find("Donut", 1, true) ~= nil,
+            watch and watch.text:GetText())
+
+        refuseAuraReads()
+        refuseUnitReads("UnitExists", "UnitIsUnit", "UnitName")
+        local errorsBefore = #callbackErrors
+        setClock(9210)
+        fireTickers()
+        setClock(9220)
+        fireTickers()
+        runTimers()
+        check("a client that refuses every unit query does not throw from the sweep",
+            #callbackErrors == errorsBefore, callbackErrors[1] and callbackErrors[1])
+        check("and the list says it was not told instead of naming nobody",
+            watch ~= nil and (watch.text:GetText() or ""):find("Unknown", 1, true) ~= nil,
+            watch and watch.text:GetText())
+
+        -- Two claims about a snapshot taken while the client is refusing, checked where they
+        -- are decided rather than through the frame -- which is the only way either mutation
+        -- survives a UI-level assertion: while a good list is cached, a bad one is never built
+        -- and never noticed.
+        --
+        --   * a member the client would not confirm is KEPT. Dropping them takes them out of
+        --     the aura sweep *and* out of the "hidden by the client" count, so a refusing
+        --     client would shrink the list instead of making it admit it cannot see;
+        --   * a list built over a refusal is not CACHED. A member count that came back
+        --     unanswered once would otherwise freeze "just me" until the next roster change,
+        --     and the watch list would print a confident "nobody" about a raid for the rest
+        --     of the instance.
+        allowUnitReads()
+        Tattle.InvalidateGroupCaches()
+        local fullGroup = #Tattle.GroupUnitTokens()
+        check("a five-man raid is five members, with you counted once",
+            fullGroup == 5, "the list holds " .. fullGroup)
+
+        refuseUnitReads("UnitExists")
+        Tattle.InvalidateGroupCaches()
+        check("a member whose existence the client will not confirm is kept, not dropped",
+            #Tattle.GroupUnitTokens() >= fullGroup,
+            "the list holds " .. #Tattle.GroupUnitTokens() .. " of " .. fullGroup)
+
+        refuseUnitReads("GetNumGroupMembers")
+        Tattle.InvalidateGroupCaches()
+        local degraded = #Tattle.GroupUnitTokens()
+        allowUnitReads()
+        check("and a group list built over a refused member count is not kept as the group",
+            #Tattle.GroupUnitTokens() == fullGroup,
+            "the refusal left " .. degraded .. " of " .. fullGroup .. " members behind")
+
+        -- The group snapshot is back to normal; the frame follows on the next sweep.
+        clearAuras()
+        silenceWho("Donut")
+        setClock(9230)
+        fireTickers()
+        check("and the list repaints once the client answers again",
+            watch ~= nil and (watch.text:GetText() or ""):find("Neural Silencer: Donut", 1, true) ~= nil,
+            watch and watch.text:GetText())
+    end)()
+end
+
 -- Switching the list off must also stop its timer.
 local tickersBefore = activeTickers()
 silSettings.display.showList = false
@@ -3639,6 +4028,80 @@ check("turning the list off hides it and cancels its timer",
     not watch:IsShown() and activeTickers() == tickersBefore - 1,
     "tickers " .. tickersBefore .. " -> " .. activeTickers())
 resetWorld()
+-- Cost, asserted rather than assumed. An event the throttle is about to discard must not
+-- first spend client calls finding out whose aura changed.
+--
+-- UNIT_AURA and UNIT_TARGET are the two loudest events this addon registers: an aura burst in
+-- a 25-man is one event per member per change, and each of those events used to pay for a
+-- group-membership test -- `UnitInRaid` first, and in a party up to three unit queries --
+-- before reaching a throttle check that is a GetTime and a subtraction, and returns. Same
+-- shape as the raid-target note in the core: ask the cheap question first, and never pay to
+-- be told to go away.
+--
+-- The baseline is a sweep that is *not* discarded, so the zero below is a claim about the
+-- throttle and not about a module that never runs at all. Written as a called function rather
+-- than a bare `do` block because the harness's main chunk is within a handful of slots of
+-- Lua's 200-locals-per-function ceiling: a `do` block's locals are counted against it, a
+-- function's are not.
+do
+    (function()
+        resetWorld()
+        setGroup({ raid = true, count = 5, selfIndex = 4 })
+        clearAuras()
+        silenceWho("Donut")
+        silSettings.display.showList = true
+        silSettings.display.showWatchers = true
+        attempt(Tattle.Silencer.OptionsChanged, Tattle.Silencer)
+        setClock(9300)
+        fireTickers()                       -- one full sweep, and it stamps the throttle
+
+        resetUnitApiCalls()
+        for member = 1, 12 do
+            dispatch("UNIT_AURA", "raid" .. member)
+            dispatch("UNIT_TARGET", "raid" .. member)
+        end
+        check("an event the throttle discards asks the client nothing at all",
+            unitApiCallCount("UnitInRaid") == 0 and unitApiCallCount("UnitIsUnit") == 0
+                and unitApiCallCount("UnitExists") == 0,
+            "24 discarded events cost " .. unitApiCallCount("UnitInRaid") .. " UnitInRaid, "
+                .. unitApiCallCount("UnitIsUnit") .. " UnitIsUnit, "
+                .. unitApiCallCount("UnitExists") .. " UnitExists")
+
+        -- And the negative half: past the throttle the same kind of event still has to work,
+        -- or the check above could be passed by a module that stopped listening entirely.
+        setClock(9302)
+        resetUnitApiCalls()
+        dispatch("UNIT_AURA", "raid1")
+        check("and the first event outside the throttle still sweeps the group",
+            unitApiCallCount("UnitInRaid") >= 1,
+            "a whole raid went unasked about: " .. unitApiCallCount("UnitInRaid") .. " UnitInRaid")
+
+        -- Why the aura reader's "stop at the first hit" has no check of its own: it is an
+        -- equivalent mutation in this harness, and the reason is a fact about the client, so
+        -- the fact is what gets asserted. 156779 and its crafted Mk3 apply *one* aura under
+        -- one spell name (verified against the live spell database -- see the note at the top
+        -- of Modules/Silencer.lua), and the Silencer module matches auras by name. One name
+        -- means the watched set has one key, which means the walk has nothing left to skip
+        -- after the hit: the same sweep costs five reads whether the early return is there or
+        -- not. Writing "a doubly-silenced member is asked once" would have measured nothing,
+        -- so it is not written. If a client split those IDs into two names -- or a player
+        -- types a second watched aura ID into the spell-ID editor -- this check is the one
+        -- that goes red, and at that point the cost claim becomes measurable and deserves a
+        -- real check.
+        local watchedNames = {}
+        for name in pairs(Tattle.silencerNames) do watchedNames[#watchedNames + 1] = name end
+        check("both silencer IDs resolve to the one watched aura name",
+            #Tattle.modules.silencer.defaultSpellIDs >= 2 and #watchedNames == 1,
+            #Tattle.modules.silencer.defaultSpellIDs .. " IDs -> " .. #watchedNames
+                .. " watched name(s): " .. table.concat(watchedNames, ", "))
+
+        silSettings.display.showList = false
+        silSettings.display.showWatchers = false
+        attempt(Tattle.Silencer.OptionsChanged, Tattle.Silencer)
+        resetWorld()
+    end)()
+end
+
 
 -- Config panel: one window, one tab per About/General/Screen Alerts + module.
 local okPanel, errPanel = callSlash("")
@@ -3667,6 +4130,114 @@ if openConfigBtn then
     local okOpen, openErr = pcall(openConfigBtn:GetScript("OnClick"), openConfigBtn)
     check("the Interface Options button opens the panel without assuming the client's UI API",
         okOpen, openErr)
+end
+-- A client that does not have the Settings category API.
+--
+-- The same assumption beta.2 crashed on -- that a client-owned UI helper is there -- sat on
+-- two more methods, in the one place where a raise costs far more than the missing feature:
+-- `RegisterInterfaceOptions` runs inside ADDON_LOADED, before `addonReady` is set. An error
+-- escaping it closed the dispatcher for the rest of the session: an addon that held its
+-- settings, showed its tabs, answered /tattle status with "no reported problems", and never
+-- said a word about a cast again. beta.2's crash was the same class of bug on a button click
+-- two hundred lines further down, where all it cost was an error bag.
+--
+-- Re-dispatched rather than called directly on purpose: a check that asserts
+-- `RegisterInterfaceOptions` does not raise still passes with the core's login-step isolation
+-- deleted, because the raise simply moves to the caller. Running the login path again is the
+-- only way to watch a raise land where a player would have felt it -- and the two checks
+-- below then pin both layers of the answer: the feature test in Config (which is why nothing
+-- is *reported*), and the isolation in Core (which is why nothing *escapes*).
+-- The three login steps the core isolates, named by the kind they report under. The harness
+-- registers a module whose initialize throws on purpose, so "did the total count of reported
+-- problems move?" would read that fixture as a swallowed error; naming the steps is exact.
+-- Globals, because this file's main chunk sits within a few slots of Lua's 200-locals-per-
+-- function ceiling and a `do` block's locals are counted against it.
+LOGIN_STEP_KINDS = {
+    "the screen alert could not be set up",
+    "the config panel's module tabs could not be built",
+    "Tattle was not added to the client's settings list",
+}
+function swallowedLoginStep()
+    for _, kind in ipairs(LOGIN_STEP_KINDS) do
+        local problem = Tattle.SessionProblems()[kind]
+        if problem then return kind .. " (" .. tostring(problem.detail) .. ")" end
+    end
+end
+
+do
+    (function()
+        local savedRegister = Settings.RegisterCanvasLayoutCategory
+        Settings.RegisterCanvasLayoutCategory = nil
+
+        local loginErrors = dispatch("ADDON_LOADED", "Tattle")
+        check("login survives a client with no Settings category API",
+            #loginErrors == 0, table.concat(loginErrors, "; "))
+
+        -- Asserted by kind rather than by total: this section of the harness has its own
+        -- deliberately broken module whose initialize throws, and re-running login increments
+        -- *its* count, which is the fixture working and not the addon swallowing something.
+        check("and the missing settings entry is answered by a guard, not by a swallowed error",
+            swallowedLoginStep() == nil,
+            "a login step reported: " .. (swallowedLoginStep() or "none"))
+
+        -- The half a player would notice. A swap alerts on chat, which proves more than
+        -- /tattle status can: status is a slash command, and it keeps working when the thing
+        -- that died was the event path.
+        swap.enabled, swap.scope = true, "group"
+        swap.alerts.console, swap.alerts.audio, swap.alerts.screen = false, false, false
+        swap.alerts.chat, swap.alerts.chatType = true, "PARTY"
+        resetWorld()
+        setGroup({ raid = true, count = 5, selfIndex = 4 })
+        advanceClock(60)
+        table.wipe(sentMessages)
+        dispatch("UNIT_SPELLCAST_CHANNEL_START", "raid2", "guid-login-survived", 161399)
+        runTimers()
+        check("and the addon still alerts afterwards, which is what a raise at login takes away",
+            #sentMessages == 1 and (sentMessages[1].message or ""):find("Swapblaster", 1, true) ~= nil,
+            #sentMessages .. " message(s): " .. tostring(sentMessages[1] and sentMessages[1].message))
+
+        Settings.RegisterCanvasLayoutCategory = savedRegister
+    end)()
+end
+
+-- The isolation layer on its own, without leaning on Config's feature test: a login step that
+-- genuinely throws. The two checks above pin the *guard* (a missing API is a missing feature,
+-- not an error); this pins the *wrapper*, which is what keeps a raise from closing the
+-- dispatcher for the rest of the session -- beta.2's whole-session consequence, from a bug
+-- class this addon has already paid for once. Deleting the wrapper cannot be seen any other
+-- way, because a step that never raises needs no wrapper.
+do
+    (function()
+        local realBuildTabs = Tattle.Config.BuildModuleTabs
+        Tattle.Config.BuildModuleTabs = function() error("the test tab builder refuses to run") end
+
+        local loginErrors = dispatch("ADDON_LOADED", "Tattle")
+        check("a login step that throws does not close the dispatcher",
+            #loginErrors == 0, table.concat(loginErrors, "; "))
+
+        local stepProblem = Tattle.SessionProblems()["the config panel's module tabs could not be built"]
+        check("and the throw is counted against the step that failed, which is what /tattle status names",
+            stepProblem ~= nil and stepProblem.count >= 1,
+            "nothing reported for the failed step")
+
+        -- And the half a player feels: the event path is open afterwards.
+        swap.enabled, swap.scope = true, "group"
+        swap.alerts.console, swap.alerts.audio, swap.alerts.screen = false, false, false
+        swap.alerts.chat, swap.alerts.chatType = true, "PARTY"
+        resetWorld()
+        setGroup({ raid = true, count = 5, selfIndex = 4 })
+        advanceClock(60)
+        table.wipe(sentMessages)
+        dispatch("UNIT_SPELLCAST_CHANNEL_START", "raid2", "guid-step-threw", 161399)
+        runTimers()
+        check("and the addon still alerts after a login step threw",
+            #sentMessages == 1 and (sentMessages[1].message or ""):find("Swapblaster", 1, true) ~= nil,
+            #sentMessages .. " message(s): " .. tostring(sentMessages[1] and sentMessages[1].message))
+
+        Tattle.Config.BuildModuleTabs = realBuildTabs
+        attempt(Tattle.Config.BuildModuleTabs, Tattle.Config)   -- leave the tabs as they were
+        resetWorld()
+    end)()
 end
 
 -- Tabs found by module rather than by position. These read "the last tab" and "tab 4",
@@ -3875,7 +4446,7 @@ check("a module registered late still gets settings",
 -- on the shipped modules. This is what a fresh install gets, and it is the second
 -- half of the beta report - the shipped defaults had the console line on and the
 -- on-screen warning off, which is the opposite of an alert.
-local freshAlerts = TattleDB.modules.latecomer.alerts
+freshAlerts = TattleDB.modules.latecomer.alerts
 check("a fresh install alerts on screen, and only on screen",
     freshAlerts.screen == true and freshAlerts.console == false
         and freshAlerts.chat == false and freshAlerts.audio == false,
@@ -4107,13 +4678,61 @@ check("the client-API audit actually opened the files it polices",
 check("no module or command reaches past the core's accessors for a client value",
     #apiOffenders == 0, "\n  " .. table.concat(apiOffenders, "\n  "))
 
+-- The other half of the same rule, on the other axis: a module that schedules its own
+-- timer has stepped outside the dispatcher, and the dispatcher is where the idle gate
+-- lives. That is not a style preference -- it is the bug this release is about. The watch
+-- list's `C_Timer.NewTicker` meant an entire Mythic+ key was spent sweeping auras twice a
+-- second, in the one context where the client answers them with refusals, from a callback
+-- nothing wrapped in pcall. `Tattle.NewTicker` / `Tattle.After` carry the gate and the
+-- reporting, so a module has no reason to reach for the client's timer directly, and this
+-- audit is what keeps that from quietly becoming true again the next time a module wants a
+-- refresh.
+local TIMER_APIS = { "C_Timer%.After", "C_Timer%.NewTimer", "C_Timer%.NewTicker" }
+local timerOffenders = {}
+local timerScanned = 0
+-- Wider than the client-value audit above, which polices only the modules and the slash
+-- command: this one is about *who may schedule work*, and the config panel and the screen
+-- alert both schedule work. Excluded on purpose are the core, which is where the gate lives,
+-- and Probe, the addon's one deliberate exemption from staying quiet.
+local TIMER_POLICED = {
+    ["Commands.lua"] = true, ["Config.lua"] = true,
+    ["ConfigSpellIDs.lua"] = true, ["ScreenAlert.lua"] = true,
+}
+for _, file in ipairs(files) do
+    if file:match("^Modules/") or TIMER_POLICED[file] then
+        local handle = io.open(ADDON_DIR .. "/" .. file, "r")
+        if handle then
+            timerScanned = timerScanned + 1
+            local lineNo = 0
+            for rawLine in handle:lines() do
+                lineNo = lineNo + 1
+                local line = rawLine:gsub("^%s+", "")
+                if not line:match("^%-%-") then
+                    for _, api in ipairs(TIMER_APIS) do
+                        if line:match(api) then
+                            table.insert(timerOffenders, file .. ":" .. lineNo .. ": " .. line)
+                        end
+                    end
+                end
+            end
+            handle:close()
+        end
+    end
+end
+check("the timer audit actually opened the files it polices",
+    timerScanned >= 6,
+    "scanned " .. timerScanned .. " file(s); every module, Commands, Config, ConfigSpellIDs "
+        .. "and ScreenAlert should be in it")
+check("nothing outside the core schedules work around its idle gate",
+    #timerOffenders == 0, "\n  " .. table.concat(timerOffenders, "\n  "))
+
 -- A module whose declared out-of-combat policy resolves to nothing gates nothing,
 -- and alpha.3 shipped precisely that: the policy table entry was built from a global
 -- that had not been defined yet. The behaviour check above (the gate has to drop as
 -- well as allow) is the real guard; this one is what makes the mistake obvious rather
 -- than merely detectable.
 local KNOWN_POLICIES = { start = true, all = true }
-local policyOffenders = {}
+policyOffenders = {}
 for moduleId, module in pairs(Tattle.modules) do
     local policy = module.outOfCombat
     if policy ~= nil and not KNOWN_POLICIES[policy] then
@@ -4128,19 +4747,19 @@ check("every module asks for an out-of-combat policy the core implements",
 -- that only exists in 5.2+ compiles happily here and dies in CI, on a line no review
 -- comment would catch, so the constructs themselves are audited - in the addon and in
 -- this file, which CI runs under 5.1 as well.
-local FUTURE_LUA = {
+FUTURE_LUA = {
     "//", "<<", ">>", "bit32.", "math.type(", "math.tointeger(", "math.maxinteger",
     "math.atan(", "table.move(", "table.pack(", "table.unpack(", "utf8.", "string.pack(",
     "warn(", "<close>", "<const>", "goto ", "::",
 }
-local luaOffenders = {}
-local ownPath = (debug.getinfo(1, "S").source or ""):gsub("^@", "")
+luaOffenders = {}
+ownPath = (debug.getinfo(1, "S").source or ""):gsub("^@", "")
 -- Every file that ships, from the TOC, plus this one - not a hand-written list of
 -- the files somebody remembered. A hard-coded list silently stops covering the addon
 -- the moment a file is added or renamed, and the three UI files this list used to
 -- omit (Config.lua, ScreenAlert.lua, ConfigSpellIDs.lua) are ones a player will
 -- notice: a `//` in any of them kills the config panel in the game, in silence.
-local toRead = { { ownPath, "Tests/wow_stub.lua" } }
+toRead = { { ownPath, "Tests/wow_stub.lua" } }
 for _, file in ipairs(files) do
     toRead[#toRead + 1] = { ADDON_DIR .. "/" .. file, file }
 end
@@ -4148,7 +4767,7 @@ end
 check("the Lua-version audit reads every file that ships",
     #toRead >= #files + 1,
     "read " .. (#toRead - 1) .. " of " .. #files .. " shipped files")
-local luaScanned = 0
+luaScanned = 0
 for _, source in ipairs(toRead) do
     local handle = io.open(source[1], "r")
     if handle then
@@ -4384,6 +5003,34 @@ do
     check("a readable protected member is named (baseline)",
         #readableCarriers == 1 and groupSize >= 2,
         #readableCarriers .. " carriers of " .. groupSize .. " members, " .. #readableHidden .. " hidden")
+
+    -- No cast-window API on this build.
+    --
+    -- The Swapblaster's channel is 1.5 s, and the module measures it to decide which of two
+    -- player-visible sentences to print: "was cut short" or "cast ended". With no window to
+    -- measure against it must say the second, because "cut short" tells the group the
+    -- griefer failed when the griefer succeeded -- beta.1 shipped exactly that sentence for
+    -- every completed swap, by reading the client's millisecond pair as seconds.
+    --
+    -- This scenario is also the reason the two APIs stopped being captured at load: while
+    -- they were, `if not getter then return nil end` was unreachable and the whole
+    -- "what if this build has no cast window API" question was a comment rather than a path.
+    withoutApis({ "UnitChannelInfo", "UnitCastingInfo" }, function()
+        raidOfFive()
+        chatOnlyAlerts("swapblaster", "PARTY")
+        advanceClock(60)
+        dispatch("UNIT_SPELLCAST_CHANNEL_START", "raid5", "guid-windowless-start", 161399)
+        advanceClock(0.4)
+        dispatch("UNIT_SPELLCAST_CHANNEL_STOP", "raid5", "guid-windowless-stop", 161399)
+        -- A chat send is scheduled 0.1 s out, so a scenario that does not run its own timers
+        -- spends its messages on whichever scenario calls runTimers next: a false green here
+        -- and a false red three checks down, which is exactly what it did.
+        runTimers()
+        check("a build with no cast-window API says the cast ended, not that it was cut short",
+            messageContaining("cast ended") ~= nil and messageContaining("cut short") == nil,
+            joinedAlerts())
+    end)
+
     withoutApis({ "C_UnitAuras" }, function()
         local carriers, hidden = Tattle.AuraCarrierSplit(silenced, "HELPFUL")
         check("a build with no aura reader leaves every member unanswered, none unprotected",
@@ -4411,7 +5058,7 @@ do
     end)
 end
 
-local geometrySeen = {}
+geometrySeen = {}
 for _, line in ipairs(nilGeometry) do
     if not geometrySeen[line] then geometrySeen[#geometrySeen + 1] = line end
 end
@@ -4447,7 +5094,7 @@ check("no timer or ticker callback threw",
 check("no display or settings call the harness drove by hand threw",
     #displayErrors == 0, table.concat(unique(displayErrors), "; "))
 
-local proxied = {}
+proxied = {}
 for _, f in ipairs(frames) do
     for key in pairs(f._proxied) do proxied[key] = true end
 end
@@ -4459,6 +5106,970 @@ realPrint("  " .. table.concat(keys, ", "))
 
 check("no scenario rewound the client clock to make a module's record look stale",
     #clockRewinds == 0, table.concat(clockRewinds, "; "))
+
+-- ============================================================================
+-- What the second review round found that this file could not see.
+--
+-- Every scenario here exists because deleting a guard left the suite green. The pattern they
+-- share is the one the checks above had to learn the hard way: sample the counters *before*
+-- the transition being asserted on (a fight, a checkbox, a window closing), prove the thing
+-- was alive immediately before, and assert the negative half of every gate.
+-- ============================================================================
+
+-- Tabs found by module, not by position: the lookup the config scenario uses lives inside
+-- that scenario's own `do` block, and a late section that reached for it would be reading a
+-- nil global rather than a compile error.
+local function tabOfModule(moduleId)
+    local panelFrame = Tattle.Config and Tattle.Config.frame
+    if not (panelFrame and panelFrame.tabs) then return nil end
+    for i, tab in ipairs(Tattle.Config.moduleTabs or {}) do
+        if tab.moduleId == moduleId then return panelFrame.tabs[3 + i] end
+    end
+end
+
+-- 1. A module switched off at its own tab has to stop doing things.
+--
+-- The Silencer's checkbox was a bare write to `settings.enabled`, and nothing in the module
+-- ever read that field. The core consults it for alerts and for events, but the watch list is
+-- repainted by the module's *own* ticker, so a module the player turned off kept reading the
+-- raid's auras twice a second and kept painting a list while /tattle status reported it OFF.
+do
+    (function()
+        local SIL = TattleDB.modules.silencer
+        local SILDISP = SIL.display
+        resetWorld()
+        allowUnitReads()
+        setGroup({ raid = true, count = 5, selfIndex = 4 })
+        clearAuras()
+        silenceWho("Donut")
+        SIL.enabled = true
+        SILDISP.showList = true
+        SILDISP.showWearers = true
+        SILDISP.showWatchers = false
+        attempt(Tattle.Silencer.OptionsChanged, Tattle.Silencer)
+
+        local enableBox = tabOfModule("silencer")
+            and findCheckButton(tabOfModule("silencer"), "Enable module")
+        setClock(41000)
+        fireTickers()                     -- one accepted sweep: this list is live right now
+        local list = findFrameByName("TattleWatchFrame")
+        local drawing = list ~= nil and list:IsShown()
+            and list.text and list.text:GetText() or nil
+        check("baseline: the watch list is drawing before its module is switched off",
+            drawing ~= nil and drawing:find("Donut", 1, true) ~= nil and enableBox ~= nil,
+            "drawing: " .. tostring(drawing) .. "; enable box found: " .. tostring(enableBox ~= nil))
+
+        -- Through the checkbox, the way a player turns a module off.
+        local tickersBefore = activeTickers()
+        enableBox:SetChecked(false)
+        local onEnable = enableBox:GetScript("OnClick")
+        if onEnable then attempt(onEnable, enableBox) end
+
+        -- Asked before any timer runs, because the click itself has to be enough: the panel
+        -- tells the module that its settings changed, and a module that owns on-screen UI takes
+        -- it down at that moment. Waiting for the next refresh would leave a list on screen for
+        -- a module the player had just switched off - and would hide a checkbox that notifies
+        -- nobody, because the guard inside Refresh would have covered it by the next tick.
+        check("and its watch list goes away the moment the box is unticked",
+            list ~= nil and not list:IsShown(),
+            "still showing: " .. tostring(list and list.text and list.text:GetText()))
+
+        -- The tick has to go with it. The guard inside Refresh would make a live ticker
+        -- harmless - it would wake twice a second, decide to do nothing, and go back to
+        -- sleep - and "harmless" is not the same as "free": that is 120 wakeups a minute for
+        -- a feature nobody switched on, in every raid, forever.
+        check("and the list's tick is cancelled, not just silenced",
+            activeTickers() == tickersBefore - 1,
+            "tickers " .. tickersBefore .. " -> " .. activeTickers())
+
+        advanceClock(3)
+        local midLookups = auraLookups
+        fireTickers()
+        check("and a module switched off at its own tab asks the client nothing",
+            auraLookups == midLookups,
+            (auraLookups - midLookups) .. " aura reads after the module was switched off")
+
+        -- Back on, through the same box: the switch is not one-way.
+        enableBox:SetChecked(true)
+        if onEnable then attempt(onEnable, enableBox) end
+        setClock(41500)
+        fireTickers()
+        check("and turning the module back on brings the list and its sweep back",
+            list ~= nil and list:IsShown() and activeTickers() == tickersBefore
+                and (list.text:GetText() or ""):find("Donut", 1, true) ~= nil,
+            "tickers " .. activeTickers() .. ", list reading "
+                .. tostring(list and list.text and list.text:GetText()))
+
+        -- And a module switched off by something other than its own tab - last night's saved
+        -- variables, a profile swap, a script - still has to stop painting. That state has
+        -- exactly one way into the module's draw path: the reposition teardown, which is
+        -- deliberately allowed while the module is off, because players position a list before
+        -- they turn it on. So this is where the guards inside Refresh and ApplyVisibility earn
+        -- their keep - everywhere else the checkbox's notification got there first.
+        TattleDB.modules.silencer.enabled = false
+        attempt(Tattle.Silencer.EnableDragMode, Tattle.Silencer)
+        local previewUp = list ~= nil and list:IsShown()
+        local sweptOff = auraLookups
+        attempt(Tattle.Silencer.DisableDragMode, Tattle.Silencer)
+        check("and a module switched off by another route still puts its list away when repositioning ends",
+            previewUp and list ~= nil and not list:IsShown(),
+            "repositioned while off: preview up " .. tostring(previewUp)
+                .. ", shown after Done: " .. tostring(list and list:IsShown())
+                .. " reading " .. tostring(list and list.text and list.text:GetText()))
+        -- Cost, same rule: the draw path a module of its own invokes has to obey the switch
+        -- too, or an off module pays a raid of aura reads to repaint a list it then hides.
+        check("and putting that list away asks the client about no auras",
+            auraLookups == sweptOff,
+            (auraLookups - sweptOff) .. " aura reads spent by a module that is switched off")
+
+        TattleDB.modules.silencer.enabled = true
+        SILDISP.showList = false
+        attempt(Tattle.Silencer.OptionsChanged, Tattle.Silencer)
+        resetWorld()
+    end)()
+end
+
+-- 2. Reposition mode has to end when the window it was opened from closes.
+--
+-- Both preview frames are built to stay up until "Done Repositioning" is clicked, and while
+-- the watch list thinks a player is holding it its draw path returns early. Closing the panel
+-- by its own X (which never goes through Config:Hide) therefore used to strand the fabricated
+-- "Neural Silencer: Donut, Pancakes" over the UI for the rest of the session, and leave the
+-- alert preview up with its mouse enabled swallowing clicks inside its rectangle.
+do
+    (function()
+        local SILDISP = TattleDB.modules.silencer.display
+        resetWorld()
+        allowUnitReads()
+        setGroup({ raid = true, count = 5, selfIndex = 4 })
+        clearAuras()
+        silenceWho("Donut")
+        TattleDB.modules.silencer.enabled = true
+        SILDISP.showList = true
+        SILDISP.showWearers = true
+        SILDISP.showWatchers = false
+        attempt(Tattle.Silencer.OptionsChanged, Tattle.Silencer)
+        setClock(42000)
+        fireTickers()
+
+        attempt(Tattle.Silencer.EnableDragMode, Tattle.Silencer)
+        local list = findFrameByName("TattleWatchFrame")
+        local previewUp = list ~= nil and list:IsShown()
+        local previewText = list and list.text and list.text:GetText() or ""
+        local panelFrame = Tattle.Config.frame
+        -- The X: hiding the frame directly, the way the panel template's close button does.
+        Tattle.Config:Show()
+        if panelFrame then attempt(panelFrame.Hide, panelFrame) end
+        advanceClock(2)
+        fireTickers()
+
+        local after = list and list.text and list.text:GetText() or ""
+        check("closing the panel by its X does not leave the sample names on screen",
+            previewUp and previewText:find("Pancakes", 1, true) ~= nil
+                and after:find("Pancakes", 1, true) == nil,
+            "preview was: " .. previewText .. "; after the close: " .. after)
+        check("and the list repaints from the group the client actually described",
+            list ~= nil and list:IsShown() and after:find("Donut", 1, true) ~= nil,
+            after)
+
+        -- The alert's preview: the same teardown, a different frame, and this one had the
+        -- mouse switched on for the drag.
+        attempt(Tattle.ScreenAlert.EnableDragMode, Tattle.ScreenAlert)
+        local preview = findFrameByName("TattleScreenAlertFrame")
+        local upBefore = preview ~= nil and preview:IsShown()
+        Tattle.Config:Show()
+        if panelFrame then attempt(panelFrame.Hide, panelFrame) end
+        advanceClock(30)
+        runTimers()
+        check("closing the panel takes the alert's reposition preview down too",
+            upBefore and preview ~= nil and not preview:IsShown(),
+            "up before the close: " .. tostring(upBefore) .. "; still shown: "
+                .. tostring(preview and preview:IsShown()))
+
+        -- The negative half of the same guard. Closing a settings window is not a reason to
+        -- take a warning off the screen, so the teardown asks before it hides anything.
+        Tattle.ScreenAlert:Show("a warning that is still on screen")
+        local upNow = preview ~= nil and preview:IsShown()
+        Tattle.Config:Show()
+        if panelFrame then attempt(panelFrame.Hide, panelFrame) end
+        check("and a panel that is not repositioning leaves a live alert on screen",
+            upNow and preview ~= nil and preview:IsShown(),
+            "alert was up: " .. tostring(upNow) .. "; still shown: "
+                .. tostring(preview and preview:IsShown()))
+
+        attempt(Tattle.ScreenAlert.Hide, Tattle.ScreenAlert)
+        runTimers()
+        SILDISP.showList = false
+        attempt(Tattle.Silencer.OptionsChanged, Tattle.Silencer)
+        resetWorld()
+    end)()
+end
+
+-- 3. A line the player switched off must not be paid for.
+--
+-- The wearer sweep is one aura read per group member, and the wearers line is switched off
+-- independently of the list - so the reads were made to build a table the draw function then
+-- discarded. Same shape as the throttle bug: full price on the way to the bin.
+do
+    (function()
+        local SILDISP = TattleDB.modules.silencer.display
+        resetWorld()
+        allowUnitReads()
+        setGroup({ raid = true, count = 5, selfIndex = 4 })
+        clearAuras()
+        silenceWho("Donut")
+        TattleDB.modules.silencer.enabled = true
+        SILDISP.showList = true
+        SILDISP.showWearers = true
+        SILDISP.showWatchers = true
+        attempt(Tattle.Silencer.OptionsChanged, Tattle.Silencer)
+
+        setClock(43000)
+        fireTickers()
+        local whileOn = auraLookups
+        setClock(43100)
+        fireTickers()
+        local paidWhileOn = auraLookups - whileOn
+
+        SILDISP.showWearers = false
+        attempt(Tattle.Silencer.OptionsChanged, Tattle.Silencer)
+        setClock(43200)
+        local after = auraLookups
+        fireTickers()
+        check("a list with the wearers line switched off asks about no auras",
+            paidWhileOn > 0 and auraLookups == after,
+            paidWhileOn .. " reads while the line was on, " .. (auraLookups - after)
+                .. " after it was switched off")
+
+        -- ...and the list is still a list. Without this half, "no aura reads" could be
+        -- satisfied by the whole feature going quiet.
+        local list = findFrameByName("TattleWatchFrame")
+        local text = list and list.text and list.text:GetText() or ""
+        check("and the rest of the list is still drawn while the wearers line is off",
+            list ~= nil and list:IsShown() and text:find("Targeting you", 1, true) ~= nil,
+            text)
+
+        SILDISP.showList = false
+        SILDISP.showWatchers = false
+        attempt(Tattle.Silencer.OptionsChanged, Tattle.Silencer)
+        resetWorld()
+    end)()
+end
+
+-- 4. A module that throws on an event costs that module its turn, not the addon's.
+--
+-- This pcall is the difference between the beta's own symptom ("no alerts, nothing reported")
+-- and a named line in /tattle status - and it had no check, because this file's own dispatch()
+-- pcalls handlers: an unprotected error in the dispatcher was being swallowed by the harness,
+-- which is the one place a harness can hide the bug it is supposed to catch.
+do
+    (function()
+        local seen = {}
+        Tattle:RegisterModule("badhandler", {
+            name = "Bad handler",
+            description = "throws on every event it is given",
+            events = { "UNIT_SPELLCAST_CHANNEL_START" },
+            onEvent = function() error("the test handler refuses to run") end,
+        })
+        Tattle:RegisterModule("witness", {
+            name = "Witness",
+            description = "notes every event it is given",
+            events = { "UNIT_SPELLCAST_CHANNEL_START" },
+            onEvent = function(_, event) seen[#seen + 1] = tostring(event) end,
+        })
+        Tattle.RebuildModuleListeners()
+
+        resetWorld()
+        allowUnitReads()
+        setGroup({ raid = true, count = 5, selfIndex = 4 })
+        setSpellTargetName("raid2", "Maple")
+        setClock(44000)
+        advanceClock(3)
+        dispatch("UNIT_SPELLCAST_CHANNEL_START", "raid2", "guid-bad-handler", 161399)
+        runTimers()
+
+        check("a module whose handler throws does not stop the modules behind it",
+            #seen == 1, "the module registered after the thrower saw " .. #seen .. " event(s)")
+        local problems = Tattle.SessionProblems()
+        local thrown = problems["module badhandler failed on UNIT_SPELLCAST_CHANNEL_START"]
+        check("and the throw is counted against the module that threw, which is what /tattle status names",
+            thrown ~= nil and thrown.count >= 1,
+            "no 'module badhandler failed on <event>' among: "
+                .. (next(problems) == nil and "none" or "the kinds above"))
+
+        -- Out again, the way the latecomer scenario leaves nothing behind.
+        Tattle.modules.badhandler = nil
+        Tattle.modules.witness = nil
+        for i = #Tattle.moduleOrder, 1, -1 do
+            if Tattle.moduleOrder[i] == "badhandler" or Tattle.moduleOrder[i] == "witness" then
+                table.remove(Tattle.moduleOrder, i)
+            end
+        end
+        Tattle.RebuildModuleListeners()
+        resetWorld()
+    end)()
+end
+
+-- 5. Text that is not a list of numbers must never become spell IDs.
+--
+-- The editor's validation banner is a display affordance; the filter inside ParseSpellIDList
+-- is the gate. What a player types is stored verbatim otherwise, and `spellToModule` would
+-- then be keyed on "Pancakes," - a spell no cast can ever match - so one sentence typed into
+-- that box would silently switch a detector off, at the next /reload, with no complaint
+-- anywhere. (With the filter, prose parses to nothing, and an empty list means "use the
+-- module's defaults", which is the loud and recoverable outcome.)
+do
+    (function()
+        local moduleTab = tabOfModule("swapblaster")
+        local edit = moduleTab and findMultiLineEditBox(moduleTab)
+        local saveBtn = moduleTab and findButton(moduleTab, "Save")
+        local resetBtn = moduleTab and findButton(moduleTab, "Reset to Defaults")
+        check("the spell-ID editor is reachable for this check",
+            edit ~= nil and saveBtn ~= nil and resetBtn ~= nil, "widget lookup failed")
+
+        if edit and saveBtn then
+            local onTextChanged = edit:GetScript("OnTextChanged")
+            local onSave = saveBtn:GetScript("OnClick")
+            edit:SetText("Pancakes, please stop gripping me")
+            if onTextChanged then attempt(onTextChanged, edit, true) end
+            if onSave then attempt(onSave, saveBtn) end
+
+            local stored = TattleDB.modules.swapblaster.spellIDs or {}
+            local nonNumbers, parts = 0, {}
+            for _, id in ipairs(stored) do
+                parts[#parts + 1] = tostring(id)
+                if type(id) ~= "number" then nonNumbers = nonNumbers + 1 end
+            end
+            check("text typed into the spell-ID box is not stored as spell IDs",
+                nonNumbers == 0 and #stored == 0,
+                #stored .. " value(s) stored, " .. nonNumbers .. " of them not numbers: "
+                    .. table.concat(parts, ", "))
+
+            -- Back to the shipped list so no later scenario inherits a module watching
+            -- nothing, and so the reset button's own path is exercised after the save.
+            local onReset = resetBtn and resetBtn:GetScript("OnClick")
+            if onReset then attempt(onReset, resetBtn) end
+            runTimers()
+            check("and the box can be put back to the built-in IDs",
+                #(TattleDB.modules.swapblaster.spellIDs or {}) > 0,
+                "still empty after Reset to Defaults")
+        end
+        resetWorld()
+    end)()
+end
+
+-- 6. A watcher snapshot built over a refusal is not the roster.
+--
+-- The sibling list (GroupUnitTokens) has this check; the target list did not, and it is the
+-- one that prints "Targeting you: nobody" - a confident statement about the whole raid, off a
+-- single refused GetNumGroupMembers.
+do
+    (function()
+        resetWorld()
+        allowUnitReads()
+        Tattle.InvalidateGroupCaches()
+        setGroup({ raid = true, count = 5, selfIndex = 4 })
+        setTarget("raid2", "player")
+        setTarget("raid3", "player")
+        local healthy = #Tattle.GroupTargetEntries()
+        check("baseline: two members are targeting you before the client starts refusing",
+            healthy >= 2, "the list holds " .. healthy)
+
+        refuseUnitReads("GetNumGroupMembers")
+        Tattle.InvalidateGroupCaches()
+        local degraded = #Tattle.GroupTargetEntries()
+        allowUnitReads()
+        check("and a watcher snapshot built over a refused member count is not kept as the roster",
+            #Tattle.GroupTargetEntries() == healthy,
+            "the refusal left " .. degraded .. " of " .. healthy .. " watchers behind")
+        check("so the watchers are there again on the next look, with no roster event in between",
+            #Tattle.GroupTargetEntries() == healthy,
+            "still " .. #Tattle.GroupTargetEntries() .. " of " .. healthy)
+        Tattle.InvalidateGroupCaches()
+        resetWorld()
+    end)()
+end
+
+-- 7. A fresh alert owns the fade timer; the old alert's timer must not outlive it.
+--
+-- ScreenAlert:Show cancels the pending hide before re-arming. Covered for Hide() by the
+-- reposition check; this is the Show() half, and the stub's Cancel could not express
+-- cancellation at all until the ticker handles grew a `cancelled` flag.
+do
+    (function()
+        local function pendingCount()
+            local n = 0
+            for _, entry in ipairs(timers) do
+                if not entry.cancelled then n = n + 1 end
+            end
+            return n
+        end
+        attempt(Tattle.ScreenAlert.Hide, Tattle.ScreenAlert)
+        runTimers()
+        local before = pendingCount()
+        Tattle.ScreenAlert:Show("first alert")
+        advanceClock(0.2)
+        Tattle.ScreenAlert:Show("second alert")
+        local grew = pendingCount() - before
+        check("a second alert leaves one pending fade timer, not two",
+            grew <= 1, "pending one-shot timers grew by " .. grew)
+        attempt(Tattle.ScreenAlert.Hide, Tattle.ScreenAlert)
+        runTimers()
+    end)()
+end
+
+-- 8. A spell name the client will not let the addon store is a spell it cannot watch - and
+--    has to say so.
+--
+-- Keying a table on a restricted value raises, so the guard is load-bearing; but the half a
+-- player can see is the report. Without the PlainText test the guard vanishes into a client
+-- that happens to accept the key in here, and the addon watches a name it can never match.
+do
+    (function()
+        local realGetSpellName = C_Spell.GetSpellName
+        C_Spell.GetSpellName = function() return Secret.asSecret("Neural Silencer") end
+        local names = {}
+        local ok, err = pcall(Tattle.ResolveSpellNames, names, { 161399 })
+        C_Spell.GetSpellName = realGetSpellName
+
+        local keys = 0
+        for _ in pairs(names) do keys = keys + 1 end
+        local problems = Tattle.SessionProblems()
+        local reported = problems["a spell name could not be read from spell ID 161399"]
+        check("an unprintable spell name is not used as a watched-spell key",
+            ok and keys == 0, "the set holds " .. keys .. " key(s)"
+                .. (ok and "" or (": " .. tostring(err))))
+        check("and the player is told the spell went dead, rather than the module going quiet",
+            reported ~= nil and reported.count >= 1,
+            "no 'a spell name could not be read from spell ID 161399' problem counted")
+    end)()
+end
+
+-- 9. The probe may corroborate a swap from geometry, but only from samples that belong to the
+--    channel being described.
+--
+-- The samples are keyed by the caster's slot - the probe cannot identify a cast - and
+-- CHANNEL_STOP was the only path that dropped them. A snapshot older than any channel this
+-- addon watches cannot belong to the stop being reported, so comparing it would print
+-- "traded places" naming a member from two moments that never existed at the same time. What
+-- the guard must not do is lose the backfire case: the client sends INTERRUPTED and
+-- CHANNEL_STOP together for a swap that goes off, in the same second.
+do
+    (function()
+        resetWorld()
+        allowUnitReads()
+        setGroup({ raid = true, count = 5, selfIndex = 4 })
+        callSlash("probe")
+
+        -- An interrupted channel is still compared: this is the cast players care about.
+        setClock(45000)
+        setTarget("raid1", "raid5")
+        -- Coordinates nobody else occupies: the default spacing puts members on a grid, and a
+        -- second member standing on the caster's starting spot makes the probe refuse to pick
+        -- a partner ("ambiguous, not choosing") - correct behaviour, useless scenario.
+        moveUnit("raid1", 500, 500)
+        moveUnit("raid5", 530, 500)
+        local interruptMark = #printLog
+        local startErrors = dispatch("UNIT_SPELLCAST_CHANNEL_START", "raid1", "guid-cut", 161399)
+        advanceClock(0.5)
+        moveUnit("raid1", 530, 500)
+        moveUnit("raid5", 500, 500)
+        dispatch("UNIT_SPELLCAST_INTERRUPTED", "raid1", "guid-cut", 161399)
+        advanceClock(0.1)
+        local stopErrors = dispatch("UNIT_SPELLCAST_CHANNEL_STOP", "raid1", "guid-cut", 161399)
+        local cutLine = lastPrintFrom(interruptMark, "traded places") or ""
+        check("an interrupted channel is still compared, because the client sends both endings",
+            #startErrors == 0 and #stopErrors == 0
+                and cutLine:find("Maple [raid5]", 1, true) ~= nil,
+            cutLine)
+
+        -- And a sample that cannot belong to this channel is refused rather than read.
+        resetWorld()
+        setGroup({ raid = true, count = 5, selfIndex = 4 })
+        setClock(45100)
+        setTarget("raid1", "raid5")
+        moveUnit("raid1", 600, 600)
+        moveUnit("raid5", 630, 600)
+        local staleMark = #printLog
+        dispatch("UNIT_SPELLCAST_CHANNEL_START", "raid1", "guid-stale", 161399)
+        -- Thirty seconds later: no channel Tattle watches runs this long, and nobody has
+        -- said anything about this caster in between. The positions below would make the old
+        -- pair look like a completed swap.
+        advanceClock(30)
+        moveUnit("raid1", 630, 600)
+        moveUnit("raid5", 600, 600)
+        local staleErrors = dispatch("UNIT_SPELLCAST_CHANNEL_STOP", "raid1", "guid-stale", 161399)
+        callSlash("probe")
+        local traded = lastPrintFrom(staleMark, "traded places")
+        local refusedLine = lastPrintFrom(staleMark, "older than this channel")
+        check("a start sample too old to belong to this channel is not compared",
+            #staleErrors == 0 and traded == nil and refusedLine ~= nil,
+            (traded and ("claimed: " .. traded) or "no exchange claimed")
+                .. "; refusal line: " .. tostring(refusedLine))
+        resetWorld()
+    end)()
+end
+
+
+-- ============================================================================
+-- Round-four section: what an independent review found in the round-three tree.
+--
+-- Six of its findings were real and are fixed; every check below was written
+-- against the *broken* tree first and had to go red there. Three corrections to
+-- its report are recorded in the changelog: the watch list's stale copy printed
+-- "Targeting you: Me and Syrup", not "nobody"; `WatcherNames`' nil-argument path
+-- was already exercised by this file, so it was not dead; and the spell-name /
+-- caster `type()` tests are equivalents in here, not unchecked guards.
+-- ============================================================================
+
+-- R4-1. The roster the watch list draws from is the core's, not a copy of it.
+--
+-- The module kept `local targetEntries`, rebuilt on GROUP_ROSTER_UPDATE. The core drops its
+-- own caches for that event *ahead* of the idle gate; the module's handler only runs behind
+-- it. So a roster change during a fight invalidated the core's answer and left the module
+-- holding the previous one - and when you are the one who moved (raid4 -> raid2, because
+-- somebody above you left), the stale list still held your new index as a member. An entry
+-- is { owner, owner .. "target" }, so that entry asks whether *your own* target is you: a
+-- healer who self-targets is printed as somebody targeting them. Measured before the fix:
+-- `Targeting you: Me and Syrup`.
+do
+    (function()
+        resetWorld()
+        allowUnitReads()
+        local sil = TattleDB.modules.silencer
+        local keepSil = { enabled = sil.enabled, showList = sil.display.showList,
+                          showWatchers = sil.display.showWatchers, showWearers = sil.display.showWearers }
+        sil.enabled, sil.display.showList, sil.display.showWatchers, sil.display.showWearers = true, true, true, false
+        attempt(Tattle.Silencer.DisableDragMode, Tattle.Silencer)
+        setGroup({ raid = true, count = 5, selfIndex = 4 })      -- you are raid4 (Syrup)
+        setTarget("raid1", "player")                             -- Donut has you targeted
+        sil.display.showWearers = false
+        attempt(Tattle.Silencer.OptionsChanged, Tattle.Silencer)
+        setClock(41000)
+        advanceClock(1); fireTickers()
+
+        local watch = findFrameByName("TattleWatchFrame")
+        local before = watch and watch.text:GetText() or ""
+        check("baseline: the watcher line names the member who has you targeted",
+            before:find("Targeting you: Donut", 1, true) ~= nil, "before: [" .. before .. "]")
+
+        setCombatUnits("player")
+        dispatch("PLAYER_REGEN_DISABLED")
+        -- Liveness: the fight really did put the list away, or "it came back right" below
+        -- would only prove nobody ever drew it.
+        check("the pull took the list away, so the fight is what is being tested",
+            watch ~= nil and not watch:IsShown(), "shown during the fight: " .. tostring(watch and watch:IsShown()))
+
+        -- Mid-fight: somebody above you leaves, everyone shifts up (you are raid2 now), and
+        -- the member who took your old slot is the one now targeting you.
+        setTarget("raid1", nil)
+        setTarget("raid2", "player")         -- that entry is YOU, self-targeted
+        setTarget("raid4", "player")         -- whoever holds raid4 now has you targeted
+        setGroup({ raid = true, count = 5, selfIndex = 2 })
+        dispatch("GROUP_ROSTER_UPDATE")      -- gated: the module never sees this
+        advanceClock(1); fireTickers()
+
+        setCombatUnits()
+        dispatch("PLAYER_REGEN_ENABLED")
+        advanceClock(1); fireTickers()
+        local after = watch and watch.text:GetText() or ""
+        check("the watcher line follows a roster change that happened while you were fighting",
+            after:find("Syrup", 1, true) ~= nil,
+            "before: [" .. before .. "]  after: [" .. after .. "]")
+        check("and it never names you as somebody targeting you",
+            after:find("Me", 1, true) == nil, "after: [" .. after .. "]")
+
+        sil.enabled, sil.display.showList = keepSil.enabled, keepSil.showList
+        sil.display.showWatchers, sil.display.showWearers = keepSil.showWatchers, keepSil.showWearers
+        resetWorld()
+    end)()
+end
+
+-- R4-2. A refusal to say "is that index me?" must not put you in the list twice.
+--
+-- `answered` tracked the member count, the raid flag and UnitExists - but not IsYou, which is
+-- its own UnitIsUnit call. UnitIsUnit is documented SecretReturns, so inside a key "would not
+-- say" is the ordinary answer: `not IsYou(token)` became "not me", your raid index was
+-- appended, and the list still ends with "player" - so one list held you twice. Because every
+-- call that *did* answer, answered, `answered` stayed true and the doubled list was CACHED,
+-- for the rest of the instance. That is the shipped `Neural Silencer: you and you` bug
+-- (AGENTS rule 2) arriving by a second route, and the same blind spot in the watcher snapshot
+-- turns your own self-target into a watcher.
+do
+    (function()
+        resetWorld()
+        allowUnitReads()
+        setGroup({ raid = true, count = 4, selfIndex = 3 })       -- you are raid3
+        Tattle.InvalidateGroupCaches()
+        local healthy = Tattle.GroupUnitTokens()
+        check("baseline: four members, you counted once",
+            #healthy == 4, "list: " .. table.concat(healthy, " "))
+
+        refuseUnitReads("UnitIsUnit")
+        Tattle.InvalidateGroupCaches()
+        local poisoned = Tattle.GroupUnitTokens()
+        local listed = {}
+        for _, token in ipairs(poisoned) do listed[token] = true end
+        check("your own raid index is not listed beside 'player' when the client will not say",
+            not (listed.raid3 and listed.player), "list: " .. table.concat(poisoned, " "))
+
+        -- The sentence the player reads, not just the table behind it: with everybody under
+        -- a silencer, a doubled "you" in the token list comes back as "Me and Me" - which is
+        -- the beta's `Neural Silencer: you and you` report, measured on this tree before the
+        -- fix, in the harness's own capitalisation of "You".
+        setAura("player", "Neural Silencer", 156779)
+        setAura("raid3", "Neural Silencer", 156779)
+        local sil = TattleDB.modules.silencer
+        local keep = { showList = sil.display.showList, showWatchers = sil.display.showWatchers,
+                       showWearers = sil.display.showWearers }
+        sil.display.showList, sil.display.showWatchers, sil.display.showWearers = true, false, true
+        attempt(Tattle.Silencer.DisableDragMode, Tattle.Silencer)
+        attempt(Tattle.Silencer.OptionsChanged, Tattle.Silencer)
+        setClock(43000)
+        advanceClock(1); fireTickers()
+        local watch = findFrameByName("TattleWatchFrame")
+        local text = watch and watch.text:GetText() or ""
+        check("so the watch list never names you twice over a refusal",
+            text:find("Me and Me", 1, true) == nil and text:find("Me", 1, true) ~= nil,
+            "list reads: [" .. text .. "]")
+
+        allowUnitReads()
+        local rebuilt = Tattle.GroupUnitTokens()
+        check("and a group list built over that refusal is not kept as the group",
+            #rebuilt == 4, "still: " .. table.concat(rebuilt, " "))
+
+        -- The watcher snapshot has the same blind spot, and it is the one that produces a
+        -- *sentence* about a person. Ask for it over the refusal and over clean reads: same
+        -- members or fewer, never your own index added.
+        refuseUnitReads("UnitIsUnit")
+        Tattle.InvalidateGroupCaches()
+        local overRefusal = #Tattle.GroupTargetEntries()
+        allowUnitReads()
+        Tattle.InvalidateGroupCaches()
+        local clean = #Tattle.GroupTargetEntries()
+        check("and the watcher snapshot does not gain your own index over a refusal",
+            overRefusal <= clean,
+            overRefusal .. " entries built over a refusal, " .. clean .. " built over clean reads")
+
+        sil.display.showList, sil.display.showWatchers = keep.showList, keep.showWatchers
+        sil.display.showWearers = keep.showWearers
+        resetWorld()
+    end)()
+end
+
+-- R4-3. A list built over a refused UnitExists is not the group either.
+--
+-- The member-COUNT refusal has had a check since beta.3. The per-member existence refusal is a
+-- different knob (`refuseUnitReads("UnitExists")`) and no scenario ever refused it across a
+-- cache rebuild - which is what `answered` was written for, and what an independent
+-- guard-deletion sweep found running green when the rule was deleted. Caching a list built
+-- over a refusal means a phantom member (or a missing one) is the group for the rest of the
+-- instance, and the watch list keeps printing a confident claim about people it stopped asking
+-- about. Caching is invisible from outside except by identity: a cached rebuild hands back the
+-- *same table*, so that is what is asserted.
+do
+    (function()
+        resetWorld()
+        allowUnitReads()
+        setGroup({ raid = true, count = 5, selfIndex = 5 })
+        Tattle.InvalidateGroupCaches()
+
+        refuseUnitReads("UnitExists")
+        local overRefusal = Tattle.GroupUnitTokens()
+        check("baseline: a member the client will not confirm is kept, not dropped",
+            #overRefusal == 5, "the refusal left " .. #overRefusal .. " of 5 members behind")
+
+        allowUnitReads()
+        local after = Tattle.GroupUnitTokens()
+        check("but the list built over that refusal is not the one kept as the group",
+            after ~= overRefusal,
+            "the same table came back after the client started answering: the refusal was cached")
+
+        -- The watcher snapshot, same rule, different list: it is the one that prints a
+        -- sentence about who is looking at you.
+        refuseUnitReads("UnitExists")
+        local entriesOverRefusal = Tattle.GroupTargetEntries()
+        allowUnitReads()
+        local entriesAfter = Tattle.GroupTargetEntries()
+        check("and the same holds for the watcher snapshot",
+            entriesAfter ~= entriesOverRefusal,
+            "the watcher list built over a refusal was handed out again once the client answered")
+        resetWorld()
+    end)()
+end
+
+-- R4-4. "Targeting you: nobody" was printed both when nobody was looking and when this
+-- client had been told no group targets at all - and the core says out loud, in the comment
+-- above the lookup it draws from, that those two may not share a sentence (rule 6). Two
+-- opposite worlds, one string, on the one line of this addon that a player reads as "I am
+-- safe". The distinction is not free (it costs a query per member), so the sentence changed
+-- instead: "none we can see" is true in both worlds, and the one case that can be counted for
+-- free - the client refusing the watcher question - says so the way the wearers line does.
+do
+    (function()
+        resetWorld()
+        allowUnitReads()
+        local sil = TattleDB.modules.silencer
+        local keep = { showList = sil.display.showList, showWatchers = sil.display.showWatchers,
+                       showWearers = sil.display.showWearers }
+        sil.display.showList, sil.display.showWatchers, sil.display.showWearers = true, true, false
+        attempt(Tattle.Silencer.DisableDragMode, Tattle.Silencer)
+        setGroup({ raid = true, count = 5, selfIndex = 5 })
+        -- resetWorld left the target table empty: this client was told no group target at all.
+        attempt(Tattle.Silencer.OptionsChanged, Tattle.Silencer)
+        setClock(45000)
+        advanceClock(1); fireTickers()
+        local watch = findFrameByName("TattleWatchFrame")
+        local blind = watch and watch.text:GetText() or ""
+        check("a client that was told no group targets does not report 'nobody'",
+            blind:find("nobody", 1, true) == nil and blind:find("none we can see", 1, true) ~= nil,
+            "list reads: [" .. blind .. "]")
+
+        -- Same line, one member actually looking: still a name, no hedging.
+        setTarget("raid1", "player")
+        advanceClock(1); fireTickers()
+        local named = watch and watch.text:GetText() or ""
+        check("and a member who really is targeting you is still named",
+            named:find("Targeting you: Donut", 1, true) ~= nil, "list reads: [" .. named .. "]")
+
+        -- The refusal half, which is free to count. Build the roster while the client is
+        -- answering, then refuse: the watcher question is what comes back as "would not say",
+        -- and a line that says "none we can see" there is claiming the raid was empty.
+        setTarget("raid1", nil)
+        advanceClock(1); fireTickers()
+        local empty = watch and watch.text:GetText() or ""
+        refuseUnitReads("UnitIsUnit")
+        advanceClock(1); fireTickers()
+        local refused = watch and watch.text:GetText() or ""
+        allowUnitReads()
+        check("a client that will not answer the watcher question is reported as hidden, not empty",
+            refused:find("hidden by the client", 1, true) ~= nil and empty:find("hidden by the client", 1, true) == nil,
+            "before the refusals: [" .. empty .. "]  after: [" .. refused .. "]")
+
+        sil.display.showList, sil.display.showWatchers = keep.showList, keep.showWatchers
+        sil.display.showWearers = keep.showWearers
+        resetWorld()
+    end)()
+end
+
+-- R4-5. A landing the module declined to report must end its cast record.
+--
+-- START is armed precisely because the passenger is not knowable yet; SUCCEEDED is where the
+-- passenger becomes known, and with scope "only me" that is where a grip that provably landed
+-- elsewhere gets dropped. The record was read and cleared *below* that return, so the dropped
+-- landing left the caster armed: the next thing they did - a cast this module never saw begin -
+-- was announced under the previous record, whose `alerted` was already true, which means
+-- AlertForCast suppressed the sound. A silent message naming a person for a cast nothing can
+-- evidence (rule 6), and the wording was a lie: the spell had succeeded, not been interrupted.
+do
+    (function()
+        resetWorld()
+        allowUnitReads()
+        local grip = TattleDB.modules.lifegrip
+        local keep = { scope = grip.scope }
+        grip.scope = "self"                            -- the panel's "only me"
+        local wasDebug = TattleDB.debug
+        TattleDB.debug = true
+        setGroup({ raid = true, count = 5, selfIndex = 5 })
+        setClock(47000)
+
+        -- Donut grips Waffles: the passenger aura proves it landed, and it landed on raid3,
+        -- which is not you -> dropped by scope, loudly debug-printed, silently armed.
+        setAura("raid3", "Leap of Faith", 73325)
+        dispatch("UNIT_SPELLCAST_START", "raid1", "guid-r4-landed", 73325)
+        advanceClock(0.5)
+        dispatch("UNIT_SPELLCAST_SUCCEEDED", "raid1", "guid-r4-landed", 73325)
+        clearAuras()
+        advanceClock(1)
+
+        -- A later cast from the same unit that this module never saw begin, now interrupted.
+        -- Nothing about it is evidenced, so nothing may be said about it.
+        local mark = #printLog
+        dispatch("UNIT_SPELLCAST_INTERRUPTED", "raid1", "guid-r4-later", 73325)
+        local line = lastPrintFrom(mark, "interrupted")
+        check("a landing this module declined to report does not speak for a later cast",
+            line == nil, line and line or "nothing printed")
+
+        -- The other half: a start with no landing at all is still the interrupt it was. The
+        -- gate has to let things through as well as shut them.
+        local mark2 = #printLog
+        dispatch("UNIT_SPELLCAST_START", "raid2", "guid-r4-armed", 73325)
+        advanceClock(0.5)
+        dispatch("UNIT_SPELLCAST_INTERRUPTED", "raid2", "guid-r4-armed", 73325)
+        check("and a grab that began and was cut short is still reported as interrupted",
+            lastPrintFrom(mark2, "interrupted") ~= nil, "nothing printed")
+
+        grip.scope = keep.scope
+        TattleDB.debug = wasDebug
+        resetWorld()
+    end)()
+end
+
+-- R4-6. Options are openable mid-fight, and the idle gate owns what is on screen.
+--
+-- The event path (PLAYER_REGEN_DISABLED -> hide) has a check. The *visibility* decision did
+-- not, and it is the half a player sees: tick the list on inside a Mythic+ key and the frame
+-- appeared, over the encounter, drawing on reads the same gate had refused. That was a green
+-- mutation in an independent sweep (deleting `or Tattle.ShouldStayQuiet()` from
+-- ApplyVisibility), and it is the exact path a player reaches without touching a keyboard
+-- binding - the options panel is where you go to turn the thing off mid-pull.
+do
+    (function()
+        resetWorld()
+        allowUnitReads()
+        local sil = TattleDB.modules.silencer
+        local keep = { showList = sil.display.showList, showWatchers = sil.display.showWatchers,
+                       showWearers = sil.display.showWearers }
+        sil.enabled = true
+        sil.display.showList, sil.display.showWatchers, sil.display.showWearers = true, true, false
+        setGroup({ raid = true, count = 5, selfIndex = 5 })
+        setTarget("raid1", "player")
+        attempt(Tattle.Silencer.DisableDragMode, Tattle.Silencer)
+        attempt(Tattle.Silencer.OptionsChanged, Tattle.Silencer)
+        setClock(49000)
+        advanceClock(1); fireTickers()
+        local watch = findFrameByName("TattleWatchFrame")
+        check("baseline: out of combat the list is on screen",
+            watch ~= nil and watch:IsShown(), "shown: " .. tostring(watch and watch:IsShown()))
+
+        setCombatUnits("player")
+        dispatch("PLAYER_REGEN_DISABLED")
+        check("and the pull took it away",
+            watch ~= nil and not watch:IsShown(), "still shown: " .. tostring(watch and watch:IsShown()))
+
+        -- Now tick the checkbox during the fight. ApplySettings is what the panel's own
+        -- checkbox calls, and it reaches the visibility decision through ApplyVisibility.
+        attempt(Tattle.Silencer.ApplySettings, Tattle.Silencer)
+        check("ticking the list during the fight does not put it on screen",
+            watch ~= nil and not watch:IsShown(),
+            "it appeared mid-fight: " .. tostring(watch and watch:IsShown()))
+        advanceClock(1); fireTickers()
+        check("and a tick of the timer during the fight does not either",
+            watch ~= nil and not watch:IsShown(),
+            "a sweep put it back up: " .. tostring(watch and watch:IsShown()))
+
+        setCombatUnits()
+        dispatch("PLAYER_REGEN_ENABLED")
+        advanceClock(1); fireTickers()
+        check("and the list is back when the fight ends",
+            watch ~= nil and watch:IsShown(), "still hidden after the pull: " .. tostring(watch and watch:IsShown()))
+
+        sil.display.showList, sil.display.showWatchers = keep.showList, keep.showWatchers
+        sil.display.showWearers = keep.showWearers
+        resetWorld()
+    end)()
+end
+
+-- R4-7. The "Saved, now reload" notice clears itself even if you save during a fight.
+--
+-- Second and last `mustRunWhileQuiet` site in the shipped files, and the screen alert's twin:
+-- the callback takes text away rather than asking the client anything. Gate it and the notice
+-- sits under the Save button until the encounter ends - which is exactly when a player opens
+-- the panel, because that is where the spell IDs they were told to paste live.
+do
+    (function()
+        resetWorld()
+        allowUnitReads()
+        local moduleTab = tabOfModule("swapblaster")
+        local edit = moduleTab and findMultiLineEditBox(moduleTab)
+        local saveBtn = moduleTab and findButton(moduleTab, "Save")
+        local resetBtn = moduleTab and findButton(moduleTab, "Reset to Defaults")
+        check("the spell-ID editor is reachable for this check",
+            edit ~= nil and saveBtn ~= nil, "widget lookup failed")
+
+        if edit and saveBtn then
+            local findStatus = function()
+                return findFrame(moduleTab, function(f)
+                    return f.kind == "FontString" and (f._text or ""):find("Saved", 1, true) ~= nil
+                end)
+            end
+            setGroup({ raid = true, count = 5, selfIndex = 5 })
+            setCombatUnits("player")
+            dispatch("PLAYER_REGEN_DISABLED")
+
+            local onTextChanged = edit:GetScript("OnTextChanged")
+            local onSave = saveBtn:GetScript("OnClick")
+            edit:SetText("161399, 182081")
+            if onTextChanged then attempt(onTextChanged, edit, true) end
+            if onSave then attempt(onSave, saveBtn) end
+
+            local status = findStatus()
+            check("baseline: saving during a fight does put the Saved notice up",
+                status ~= nil, "no Saved notice after saving while fighting")
+            setClock(51000)
+            advanceClock(4)
+            runTimers()
+            status = findStatus()
+            check("and it goes away on its own even though the fight never ended",
+                status == nil,
+                status and ("the notice is still up: [" .. tostring(status._text) .. "]")
+                    or "cleared")
+
+            -- Leave the shipped list behind for any scenario that runs after this one.
+            local onReset = resetBtn and resetBtn:GetScript("OnClick")
+            if onReset then attempt(onReset, resetBtn) end
+            runTimers()
+            setCombatUnits()
+            dispatch("PLAYER_REGEN_ENABLED")
+        end
+        resetWorld()
+    end)()
+end
+
+-- R4-8. Solo, the watch list asks the client nothing at all.
+--
+-- The one cost guard in the module with no cost check behind it: `Refresh` returns early when
+-- you are not grouped ("a frozen list of names from before you left the group is worse than
+-- none"), and an independent sweep deleted the test and the suite stayed green. Solo the harm
+-- is small - the sweep is one member - which is the honest framing; the reason to hold it is
+-- that the promise "with nothing on screen, nothing is asked" is the same promise the module's
+-- own switch was broken on, and the shape of the bug is identical.
+do
+    (function()
+        resetWorld()
+        allowUnitReads()
+        local sil = TattleDB.modules.silencer
+        local keep = { showList = sil.display.showList, showWatchers = sil.display.showWatchers,
+                       showWearers = sil.display.showWearers }
+        sil.enabled = true
+        sil.display.showList, sil.display.showWatchers, sil.display.showWearers = true, true, true
+        attempt(Tattle.Silencer.DisableDragMode, Tattle.Silencer)
+
+        -- Live baseline first: with a group, the same sweep really does cost reads. Without
+        -- this the "solo costs nothing" check below passes for any group size, including a
+        -- world where the sweep never runs at all.
+        setGroup({ raid = true, count = 5, selfIndex = 5 })
+        setAura("raid1", "Neural Silencer", 156779)
+        setTarget("raid2", "player")
+        attempt(Tattle.Silencer.OptionsChanged, Tattle.Silencer)
+        setClock(53000)
+        advanceClock(1); fireTickers()
+        local a0, e0, i0 = auraLookups, unitExistsCalls, unitIsUnitCalls
+        advanceClock(1); fireTickers()
+        check("baseline: grouped, a sweep asks the client things",
+            (auraLookups - a0) > 0 and (unitIsUnitCalls - i0) > 0,
+            "one grouped sweep cost " .. (auraLookups - a0) .. " aura reads, "
+                .. (unitIsUnitCalls - i0) .. " UnitIsUnit, " .. (unitExistsCalls - e0) .. " UnitExists")
+
+        setGroup({})                        -- left the group; no combat, no module switch
+        attempt(Tattle.Silencer.OptionsChanged, Tattle.Silencer)
+        advanceClock(1); fireTickers()
+        local a1, e1, i1 = auraLookups, unitExistsCalls, unitIsUnitCalls
+        advanceClock(2); fireTickers()
+        advanceClock(2); fireTickers()
+        check("solo, four seconds of ticks ask the client nothing at all",
+            auraLookups == a1 and unitExistsCalls == e1 and unitIsUnitCalls == i1,
+            "solo ticks cost " .. (auraLookups - a1) .. " aura reads, "
+                .. (unitIsUnitCalls - i1) .. " UnitIsUnit, " .. (unitExistsCalls - e1) .. " UnitExists")
+        local watch = findFrameByName("TattleWatchFrame")
+        check("and the list is off screen when there is no group to list",
+            watch == nil or not watch:IsShown(), "still shown while solo")
+
+        sil.display.showList, sil.display.showWatchers = keep.showList, keep.showWatchers
+        sil.display.showWearers = keep.showWearers
+        resetWorld()
+    end)()
+end
 
 realPrint("== passed " .. checks.passed .. ", failed " .. checks.failed .. " ==")
 os.exit(checks.failed == 0 and 0 or 1)

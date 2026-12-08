@@ -9,20 +9,15 @@ local Config = Tattle.Config
 -- Localize Globals (Performance)
 -- ============================================================================
 
-local _G = _G
 local ipairs = ipairs
 local type = type
-local tonumber = tonumber
 local tostring = tostring
 local string_format = string.format
-local table_concat = table.concat
 local math_abs = math.abs
 local math_floor = math.floor
 local math_max = math.max
-local math_min = math.min
 local CreateFrame = CreateFrame
 local PlaySound = PlaySound
-local C_Timer = C_Timer
 local GameTooltip = GameTooltip
 local UIDropDownMenu_Initialize = UIDropDownMenu_Initialize
 local UIDropDownMenu_CreateInfo = UIDropDownMenu_CreateInfo
@@ -64,7 +59,6 @@ local DROPDOWN_ROW  = 40
 local SLIDER_ROW    = 62
 
 local EDITOR_WIDTH  = 620
-local EDITOR_HEIGHT = 140
 
 -- Sound effect options
 local SOUND_OPTIONS = {
@@ -106,11 +100,6 @@ local ALERT_COLORS = {
     {name = "Purple", r = 0.7, g = 0.3, b = 1.0},
     {name = "White",  r = 1.0, g = 1.0, b = 1.0},
 }
-
--- ============================================================================
--- Spell ID Helpers
--- ============================================================================
-
 
 -- ============================================================================
 -- Control Helpers
@@ -364,7 +353,10 @@ local function BuildGeneralTab(container)
 
     AddCheckbox(container, y, "Enable Tattle",
         function() return TattleDB.enabled end,
-        function(value) TattleDB.enabled = value end)
+        -- SetEnabled rather than the bare write: moving the switch has to put the watch
+        -- list away (or bring it back) right now, and the list's refresh is gated by this
+        -- very flag, so it could not notice on its own.
+        function(value) Tattle.SetEnabled(value) end)
     y = y - 36
 
     AddCheckbox(container, y, "Debug mode",
@@ -589,10 +581,25 @@ local function AddDisabledWarning(container, y)
     return y - 46
 end
 
-local function AddEnableControl(container, moduleSettings, y)
+local function AddEnableControl(container, moduleSettings, moduleId, y)
     AddCheckbox(container, y, "Enable module",
         function() return moduleSettings.enabled end,
-        function(value) moduleSettings.enabled = value end)
+        function(value)
+            moduleSettings.enabled = value
+            -- Telling the module, not just the saved variables. A module whose on-screen
+            -- state is driven by its own timer rather than the event dispatcher cannot hear a
+            -- bare field write: the Silencer's watch list stayed drawn and kept sweeping the
+            -- raid's auras for a module that /tattle status was reporting as OFF. Modules with
+            -- nothing on screen have no hook and are unaffected, and a module that throws on
+            -- re-apply costs a counted line rather than the panel.
+            local module = moduleId and Tattle.modules and Tattle.modules[moduleId]
+            if module and module.settingsChanged then
+                local ok, err = pcall(module.settingsChanged)
+                if not ok then
+                    Tattle.ReportProblem("the options for a module could not be re-applied", err)
+                end
+            end
+        end)
     return y - CHECKBOX_ROW
 end
 
@@ -680,7 +687,7 @@ local function BuildModuleTabContent(container, moduleId)
     local module = Tattle.modules and Tattle.modules[moduleId]
 
     local y = AddDisabledWarning(container, 0)
-    y = AddEnableControl(container, moduleSettings, y)
+    y = AddEnableControl(container, moduleSettings, moduleId, y)
     if not (module and module.noScope) then
         y = AddScopeControl(container, moduleSettings, y)
     end
@@ -719,6 +726,26 @@ end
 -- Panel Creation
 -- ============================================================================
 
+-- Taking down any "reposition" preview that is up, in either place that has one. Asked of
+-- each owner rather than done blindly, because leaving drag mode hides a frame and a live
+-- alert would be in it: closing a config window is not a reason to take a warning off the
+-- screen. Neither preview takes itself down - both are built to stay up until "Done
+-- Repositioning" is clicked - and while the watch list is in drag mode its own draw path
+-- returns early, so closing the window by its X used to strand the sample text
+-- ("Neural Silencer: Donut, Pancakes") over the UI permanently, with the alert preview's
+-- mouse still enabled and swallowing clicks inside its rectangle.
+local function LeaveDragModes()
+    local silencer = Tattle.Silencer
+    if silencer and silencer.IsDragging and silencer:IsDragging() then
+        silencer:DisableDragMode()
+    end
+
+    local alert = Tattle.ScreenAlert
+    if alert and alert.IsDragging and alert:IsDragging() then
+        alert:DisableDragMode()
+    end
+end
+
 local function CreateConfigPanel()
     local panel = CreateFrame("Frame", "TattleConfigPanel", UIParent, "BasicFrameTemplateWithInset")
     -- Set after the tabs are built, from what they actually occupied (below).
@@ -730,6 +757,12 @@ local function CreateConfigPanel()
     panel:SetScript("OnDragStop", panel.StopMovingOrSizing)
     panel:SetFrameStrata("DIALOG")
     panel:Hide()
+
+    -- The template's own close button hides the window without going through Config:Hide,
+    -- so the teardown has to live here as well as there. (The harness's stub fires OnHide on
+    -- a hidden frame for the same reason the client does; without that, this line would be an
+    -- untested branch in the only file that closes a window two different ways.)
+    panel:SetScript("OnHide", LeaveDragModes)
 
     panel.tabButtons = {}
     panel.tabs = {}
@@ -790,6 +823,10 @@ function Config:Show()
 end
 
 function Config:Hide()
+    -- No teardown call here on purpose: hiding the frame runs its OnHide script, which is
+    -- where LeaveDragModes lives. The panel closes three ways - this method, the template's
+    -- own X, and the client closing UI on a reload or a UI error - and one hook covers all of
+    -- them, where a call from this method alone would have covered one.
     if self.frame then
         self.frame:Hide()
     end
@@ -813,6 +850,20 @@ end
 -- ============================================================================
 
 function Config:RegisterInterfaceOptions()
+    -- Asked for, not assumed. beta.2 crashed on `Settings.Close` because that method was
+    -- assumed to exist; this is the same assumption about two different methods, in the one
+    -- place in the addon that runs at login -- where an error used to cost more than the
+    -- missing feature, because it also stopped the dispatcher from ever opening. With the
+    -- core's isolation the raise is now a counted problem; feature-testing it is what makes
+    -- the outcome a missing settings entry instead of an error bubble at login. What still
+    -- works without it is everything that matters: /tattle opens this panel.
+    local registerCategory = Settings and Settings.RegisterCanvasLayoutCategory
+    local addToCategory = Settings and Settings.RegisterAddOnCategory
+    if type(registerCategory) ~= "function" or type(addToCategory) ~= "function" then
+        Tattle.DebugPrint("this client has no Settings category API; /tattle still opens the config panel")
+        return
+    end
+
     local settingsPanel = CreateFrame("Frame", "TattleSettingsPanel")
     settingsPanel.name = "Tattle"
 
@@ -851,7 +902,7 @@ function Config:RegisterInterfaceOptions()
     slashInfo:SetPoint("TOPLEFT", openBtn, "BOTTOMLEFT", 0, -16)
     slashInfo:SetText("You can also use the slash command: /tattle")
 
-    local category = Settings.RegisterCanvasLayoutCategory(settingsPanel, "Tattle")
-    Settings.RegisterAddOnCategory(category)
+    local category = registerCategory(settingsPanel, "Tattle")
+    addToCategory(category)
     self.category = category
 end

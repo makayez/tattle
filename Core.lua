@@ -9,7 +9,19 @@
 
 local ADDON_NAME, Tattle = ...
 
-Tattle.VERSION = C_AddOns.GetAddOnMetadata(ADDON_NAME, "Version") or "Unknown"
+-- The version is a client call on the first executable line of the addon, and until now
+-- it was the one call that could stop the addon existing: a client without `C_AddOns`, or
+-- one that refuses the read, raised here, `Core.lua` never finished loading, and every
+-- file after it in the TOC got a nil namespace to index -- a load error per file and no
+-- addon. `or "Unknown"` only covered the metadata being absent, which is the harmless
+-- shape of this. Attempted now, and "Unknown" covers the whole failure.
+local version = "Unknown"
+local metadata = C_AddOns and C_AddOns.GetAddOnMetadata
+if type(metadata) == "function" then
+    local ok, value = pcall(metadata, ADDON_NAME, "Version")
+    if ok and type(value) == "string" and value ~= "" then version = value end -- plain: TOC text this addon wrote, not a client value
+end
+Tattle.VERSION = version
 
 -- ============================================================================
 -- Localize Globals
@@ -25,19 +37,10 @@ local math_min = math.min
 local string_format = string.format
 local string_lower = string.lower
 
-local IsInRaid = IsInRaid
-local UnitExists = UnitExists
-local UnitInRaid = UnitInRaid
-local UnitInParty = UnitInParty
-local UnitIsUnit = UnitIsUnit
-local UnitName = UnitName
-local UnitAffectingCombat = UnitAffectingCombat
-local GetNumGroupMembers = GetNumGroupMembers
-local SendChatMessage = SendChatMessage
-local PlaySound = PlaySound
-local C_Timer = C_Timer
-local C_UnitAuras = C_UnitAuras
-local GetTime = GetTime
+-- Every client API in this file is asked for at the call site (ApiNamed and the
+-- UnitXxxAnswer wrappers below it). A `local UnitIsUnit = UnitIsUnit` capture at the top
+-- of the file was correct on a client that has the API and untestable on one that does
+-- not, and beta.3's lesson was that the untestable half is where the surprises live.
 local CreateFrame = CreateFrame
 local UIParent = UIParent
 local pcall = pcall
@@ -125,6 +128,140 @@ local function PlainText(value)
 end
 Tattle.PlainText = PlainText
 
+-- A number the addon may compare, or nil. A hidden number reports `type() ==
+-- "number"` and then refuses `> 0`, which is the secret-string trap wearing a
+-- different hat, and `GetNumGroupMembers()` is exactly the kind of count that gets
+-- compared the moment it comes back.
+local function PlainNumber(value)
+    if type(value) ~= "number" then return nil end
+    if not pcall(SelfCompare, value) then return nil end
+    return value
+end
+
+-- An API looked up at the moment it is called. Several of these were added, renamed
+-- or removed across 11.x and 12.x, and "this build does not have it" has to come out
+-- as itself rather than as a nil that a caller reads as an answer.
+--
+-- It sits here rather than next to the cast-target APIs further down because the unit
+-- queries below use it too. Those were load-time captures (`local UnitExists =
+-- UnitExists`) through beta.3, which made each of them the one absence no test could
+-- reach -- and the watch-list sweep calls them, so their absence is a mid-fight story
+-- rather than a login-time one.
+local function ApiNamed(...)
+    for i = 1, select("#", ...) do
+        local candidate = _G[select(i, ...)]
+        if type(candidate) == "function" then return candidate end
+    end
+    return nil
+end
+-- Exported for the one thing a module must not do by hand: capture a client API while the
+-- addon loads. A module asking a unit question still goes through the `*Answer` helpers
+-- below, which keep refused / no / yes apart; this is for the APIs whose *multiple return
+-- values* a module reads itself -- a cast window, for instance, which cannot be reduced to
+-- a yes/no.
+Tattle.ApiNamed = ApiNamed
+
+-- A boolean the client actually answered with, or nil when it refused, said nothing,
+-- or handed back a secret value that an `if` may not test. type() calls a secret
+-- boolean "boolean", so attempting the comparison is the only way to tell them apart.
+local function ReadableBool(value)
+    if type(value) ~= "boolean" then return nil end
+    if not pcall(SelfCompare, value) then return nil end
+    return value
+end
+
+-- A call that answered, paired with the boolean it answered with - preserving *false* as an
+-- answer. Every "did the client say no" question in this file has to keep three outcomes
+-- apart (yes / no / would not say), and `ok and ReadableBool(x) or nil` collapses the last
+-- two into one, which is how "refused" and "answered no" end up meaning the same thing.
+local function BooleanAnswer(callSucceeded, answer)
+    if not callSucceeded then return nil end
+    return ReadableBool(answer)
+end
+
+-- "Is this answer a nothing?", asked under protection.
+--
+-- The unit APIs that answer yes/no do not answer with booleans: `UnitInRaid` and
+-- `UnitInParty` answer with the member's *index*, `UnitExists` has answered `1` for yes
+-- and nothing at all for no for as long as anyone has had an addon API, and a hidden
+-- value raises on `x == nil` because a comparison is exactly what it forbids. So the
+-- question has to be asked inside a pcall, and the raise is itself an answer.
+local function AnswerIsNo(value) return value == nil or value == false end
+
+-- A yes/no question asked of the client in the shape these APIs actually answer, with
+-- the three outcomes kept apart:
+--
+--   raised, missing API, or answered with a hidden value -> nil, "the client would not say"
+--   nil or false                                         -> false, "no"
+--   anything else, including an index and including 1     -> true,  "yes"
+--
+-- The middle row is why this exists next to ReadableBool rather than as a call to it.
+-- Routing UnitInRaid through a boolean-only reader made every "yes" -- which is the
+-- number 3, not `true` -- read as "nobody answered", and the addon stopped recognising
+-- its own group. ReadableBool is for the APIs the docs type as returning a boolean, and
+-- it is the wrong reader for everything else.
+local function AskYesNo(api, ...)
+    if not api then return nil end
+    local ok, answer = pcall(api, ...)
+    if not ok then return nil end
+    local compared, isNo = pcall(AnswerIsNo, answer)
+    if not compared then return nil end
+    return not isNo
+end
+
+-- The unit queries, each asked the same way: looked up now, run under pcall, and with
+-- "this build has no such API", "this client refused", and "this client answered" kept
+-- three answers apart. Every one of them returns true / false / nil, and a caller that
+-- wants a yes writes `== true` rather than `if x then`, so a refusal can never borrow the
+-- shape of an answer.
+local function UnitExistsAnswer(unitToken)
+    if not unitToken then return nil end
+    return AskYesNo(ApiNamed("UnitExists"), unitToken)
+end
+
+local function UnitIsUnitAnswer(a, b)
+    if not a or not b then return nil end
+    return AskYesNo(ApiNamed("UnitIsUnit"), a, b)
+end
+
+local function UnitInRaidAnswer(unitToken)
+    return AskYesNo(ApiNamed("UnitInRaid"), unitToken or "player")
+end
+
+local function UnitInPartyAnswer(unitToken)
+    return AskYesNo(ApiNamed("UnitInParty"), unitToken or "player")
+end
+
+local function IsInRaidAnswer()
+    return AskYesNo(ApiNamed("IsInRaid"))
+end
+
+-- How many members the client will count, or nil. Not AskYesNo: a count of 0 is a real
+-- answer and a "no" here would read as solo.
+local function GroupMemberCountAnswer()
+    local api = ApiNamed("GetNumGroupMembers")
+    if not api then return nil end
+    local ok, count = pcall(api)
+    if not ok then return nil end
+    return PlainNumber(count)
+end
+
+-- A unit's name exactly as the client answered it - which in restricted content is a
+-- value this addon may not look at, so callers must run it through PlainText.
+local function UnitNameAnswer(unitToken)
+    if not unitToken then return nil end
+    local api = ApiNamed("UnitName")
+    if not api then return nil end
+    local ok, name = pcall(api, unitToken)
+    if not ok then return nil end
+    return name
+end
+
+local function UnitAffectingCombatAnswer(unitToken)
+    if not unitToken then return nil end
+    return AskYesNo(ApiNamed("UnitAffectingCombat"), unitToken)
+end
+
 -- nameSet[name] == true, attempted rather than assumed: indexing a table with a
 -- secret key is a refusal, not a miss.
 local function LookupInNameSet(nameSet, name) return nameSet[name] == true end
@@ -203,7 +340,6 @@ local CAST_EVENTS = {
     UNIT_SPELLCAST_CHANNEL_START  = true,
     UNIT_SPELLCAST_CHANNEL_STOP   = true,
 }
-Tattle.CAST_EVENTS = CAST_EVENTS   -- the probe and the test harness read this
 
 -- How combat gates a module's casts, by declared policy. Each value maps to the
 -- set of cast events the dispatcher judges against the caster's combat state.
@@ -260,6 +396,13 @@ Tattle.moduleOrder = {}
 -- RebuildModuleListeners below.
 local moduleEvents = {}
 
+-- The same shape, for the events a module declared in `quietEvents`: ones it is woken
+-- for *before* the idle gates rather than after them. A module that paints anything
+-- on screen has to see the combat transition, because the rule "put it away while the
+-- player fights" cannot be carried out by code the gate is hiding -- a watch list whose
+-- only refresh is gated is a watch list that stays on screen all fight.
+local quietModuleEvents = {}
+
 -- Cast events whose caster filter has been switched off by some listening module
 -- (see the `allCasters` registration flag). Precomputed at registration: the
 -- filter runs before the listener list is walked, so it cannot ask each module
@@ -273,6 +416,7 @@ local InitializeModuleSettings
 
 local function RebuildModuleListeners()
     table_wipe(moduleEvents)
+    table_wipe(quietModuleEvents)
     table_wipe(eventAcceptsAnyCaster)
     for _, moduleId in ipairs(Tattle.moduleOrder) do
         local module = Tattle.modules[moduleId]
@@ -281,9 +425,28 @@ local function RebuildModuleListeners()
         -- for one cast - and "two Swapblaster alerts per swap" is exactly the kind of
         -- report a repeated entry in that list produces. Dropped here so the mistake
         -- cannot reach a player, and said out loud in debug so it is not invisible.
+        --
+        -- Quiet events are built first so an event named in both lists reaches the module
+        -- once, through the quiet path, rather than once before the gates and once after.
+        local quiet = {}
+        for _, ev in ipairs(module.quietEvents or {}) do
+            if not quiet[ev] then
+                quiet[ev] = true
+                local listeners = quietModuleEvents[ev]
+                if not listeners then
+                    listeners = {}
+                    quietModuleEvents[ev] = listeners
+                end
+                listeners[#listeners + 1] = moduleId
+            else
+                DebugPrint("module", moduleId, "listed quiet event", ev, "twice - registered once")
+            end
+        end
         local seen = {}
         for _, ev in ipairs(module.events) do
-            if not seen[ev] then
+            if quiet[ev] then
+                DebugPrint("module", moduleId, "listed", ev, "as both a quiet and a normal event - the quiet path dispatches it, once")
+            elseif not seen[ev] then
                 seen[ev] = true
                 local listeners = moduleEvents[ev]
                 if not listeners then
@@ -330,6 +493,10 @@ function Tattle:_RegisterModuleNow(moduleId, config)
         onEvent     = config.onEvent,
         initialize  = config.initialize,
         events      = config.events or {},
+        -- Events this module is woken for even while the addon is idle (see
+        -- quietModuleEvents above). Kept separate from `events` because the whole point
+        -- is that they are dispatched from the other side of the gates.
+        quietEvents = config.quietEvents or {},
         tabName     = config.tabName or config.name,
         extraContent = config.extraContent,
         -- Set by modules that do not filter casts, so their tab skips the
@@ -346,6 +513,14 @@ function Tattle:_RegisterModuleNow(moduleId, config)
         -- pet, a minion or an NPC cannot be the caster. A module watching
         -- something an NPC *can* cast would set this.
         allCasters = config.allCasters,
+        -- Asked for by the config panel after it changes this module's enable checkbox. The
+        -- list above is a whitelist, and a field that is not copied here is a hook that never
+        -- runs - which is exactly how the Silencer's watch list ended up outliving its own
+        -- module: the checkbox wrote `enabled`, and the only thing that repaints the list is
+        -- the module's own timer, which the write cannot reach. Named at the call site in
+        -- Config.lua's AddEnableControl, and checked in the harness by "its watch list goes
+        -- away the moment the box is unticked".
+        settingsChanged = config.settingsChanged,
     }
     if config.outOfCombat and not OUT_OF_COMBAT_EVENTS[config.outOfCombat] then
         print(string_format("Tattle: module %s asked for outOfCombat policy %q, which is not a thing -- its casts will not be combat-gated at all",
@@ -358,6 +533,9 @@ function Tattle:_RegisterModuleNow(moduleId, config)
     -- the dispatcher reads. The built-in cast events are registered up top.
     if self.eventFrame then
         for _, ev in ipairs(config.events or {}) do
+            self.eventFrame:RegisterEvent(ev)
+        end
+        for _, ev in ipairs(config.quietEvents or {}) do
             self.eventFrame:RegisterEvent(ev)
         end
     end
@@ -465,7 +643,12 @@ end
 -- GetNumGroupMembers() covers party and raid without leaning on IsInGroup's
 -- ever-shifting argument signature.
 local function IsGrouped()
-    return IsInRaid() or GetNumGroupMembers() > 0
+    -- Refused on both questions answers "not grouped", which is the direction that keeps
+    -- the addon quiet instead of the direction that has it claim a group it cannot see.
+    if IsInRaidAnswer() == true then return true end
+    local count = GroupMemberCountAnswer()
+    if count == nil then return false end
+    return count > 0
 end
 Tattle.IsGrouped = IsGrouped
 
@@ -475,13 +658,12 @@ Tattle.IsGrouped = IsGrouped
 -- the answer has to be proved printable before a string method touches it.
 local function GetUnitShortName(unitToken)
     if not unitToken then return nil end
-    -- pcall'd because the tokens handed to this are not always plain group
-    -- indexes: the swap victim lookup asks about a unit that only exists if the
-    -- client synced it, and a restricted context refuses the read rather than
-    -- returning nil.
-    local ok, fullName = pcall(UnitName, unitToken)
-    if not ok then return nil end
-    fullName = PlainText(fullName)
+    -- Guarded inside UnitNameAnswer: the tokens handed to this are not always plain
+    -- group indexes, the swap victim lookup asks about a unit that only exists if the
+    -- client synced it, and a restricted context refuses the read rather than returning
+    -- nil. A refusal and "this unit has no name" reach the same nil, which is the
+    -- conservative half: callers print "someone" rather than guessing.
+    local fullName = PlainText(UnitNameAnswer(unitToken))
     if not fullName then return nil end
     return fullName:match("^([^-]+)") or fullName
 end
@@ -491,15 +673,13 @@ Tattle.GetUnitShortName = GetUnitShortName
 local function IsGroupMemberToken(unitToken)
     if not unitToken then return false end
 
-    -- Ask through the API rather than pattern-matching the token: in restricted
-    -- content a cast event's caster argument may be a secret value, which these
-    -- queries accept and a string comparison would not. Guarded, because the
-    -- dispatcher now calls this for every cast event and an error here would
-    -- abort the whole handler rather than just one module.
-    local ok, inRaid = pcall(UnitInRaid, unitToken)
-    if ok and inRaid then return true end
-    local ok2, inParty = pcall(UnitInParty, unitToken)
-    if ok2 and inParty then return true end
+    -- Ask the client, never the token: in restricted content a cast event's caster
+    -- argument may be a secret value, which these queries accept and a string comparison
+    -- would not. The answers are compared with `== true` rather than tested, so a refusal
+    -- (nil) is not silently read as membership -- and this runs for every cast event the
+    -- raid produces, where a raise would abort the whole handler rather than one module.
+    if UnitInRaidAnswer(unitToken) == true then return true end
+    if UnitInPartyAnswer(unitToken) == true then return true end
 
     -- And you. A party numbers only the other four -- there is no "party5" that
     -- means you -- so without this your own Swapblaster or Life Grip would be
@@ -507,8 +687,7 @@ local function IsGroupMemberToken(unitToken)
     -- index and the branch above usually catches you already, but UnitIsUnit is
     -- the one question that is right in both group types, and it is secret-safe
     -- where comparing the token is not.
-    local ok3, isMe = pcall(UnitIsUnit, unitToken, "player")
-    return (ok3 and isMe) and true or false
+    return UnitIsUnitAnswer(unitToken, "player") == true
 end
 Tattle.IsGroupMemberToken = IsGroupMemberToken
 
@@ -518,8 +697,20 @@ Tattle.IsGroupMemberToken = IsGroupMemberToken
 -- is "player" and also your own raidN), which string equality cannot see.
 local function IsSameUnit(a, b)
     if not a or not b then return false end
-    local ok, same = pcall(UnitIsUnit, a, b)
-    return (ok and same) and true or false
+    return UnitIsUnitAnswer(a, b) == true
+end
+
+-- IsSameUnit's answer, with the refusal kept. `== true` is right for a sentence - "is this
+-- you?" answered "the client would not say" is best served by "no" - and wrong for building a
+-- roster, where "no" and "would not say" have to come apart: reading a refusal as "not me"
+-- appends your own raid index, and every group list ends with a "player" entry, so one list
+-- holds you twice. That is the shipped beta bug (`Neural Silencer: you and you`, AGENTS rule
+-- 2) arriving by a second route, and rule 9's same three-outcome trap in a new file position:
+-- `x == true` collapses refused/no/yes into no. Only the list builders below need this; a
+-- caller that is about to speak a sentence wants IsYou, which stays two-valued on purpose.
+local function IsYouAnswer(unitToken)
+    if not unitToken then return false end
+    return UnitIsUnitAnswer(unitToken, "player")
 end
 Tattle.IsSameUnit = IsSameUnit
 
@@ -576,23 +767,56 @@ local function GroupUnitTokens()
     if cachedTokens then return cachedTokens end
 
     local tokens = {}
-    local count = GetNumGroupMembers()
-    if IsInRaid() then
+    local memberCount = GroupMemberCountAnswer()
+    local count = memberCount or 0
+    local inRaid = IsInRaidAnswer()
+    -- Whether the client answered everything this list is built from. A snapshot taken
+    -- over a refusal is not a snapshot of the group, and these lists are dropped only on
+    -- GROUP_ROSTER_UPDATE -- so a count that came back unanswered mid-fight would freeze
+    -- "just me" for the rest of the instance, and the watch list would print a confident
+    -- "nobody" about a raid it had stopped looking at. Unanswered means: build the honest
+    -- list for right now, and ask again next sweep.
+    local answered = (memberCount ~= nil) and (inRaid ~= nil)
+    if inRaid then
         for i = 1, count do
             local token = "raid" .. i
-            if UnitExists(token) and not IsYou(token) then
-                tokens[#tokens + 1] = token
+            -- "Would not say" counts as present, for the same reason: dropping a member
+            -- this client would not confirm takes them out of the aura sweep *and* out of
+            -- the `hidden` list AuraCarrierSplit reports, so a refusing client would shrink
+            -- the watch list instead of making it say "unknown". Kept, the refused aura
+            -- read lands in `hidden` and the list says so out loud.
+            local exists = UnitExistsAnswer(token)
+            if exists ~= false then
+                if exists == nil then answered = false end
+                -- Three-way, because `not IsYou(token)` reads a refusal as "not me" and
+                -- appends your own raid index - and the list always ends with "player",
+                -- so one list then holds you twice. That is the shipped
+                -- `Neural Silencer: you and you` bug (rule 2) arriving by a second route:
+                -- UnitIsUnit is SecretReturns, so "would not say" is the *normal* answer
+                -- inside a key, not a rare one. Skipping you for one sweep costs a missed
+                -- wearer; `answered = false` is what keeps the doubled list out of the
+                -- cache, so the next sweep (<=0.25 s) re-asks and you are back.
+                local you = IsYouAnswer(token)
+                if you == false then
+                    tokens[#tokens + 1] = token
+                elseif you == nil then
+                    answered = false
+                end
             end
         end
     else
         for i = 1, math_min(count, 4) do
             local token = "party" .. i
-            if UnitExists(token) then tokens[#tokens + 1] = token end
+            local exists = UnitExistsAnswer(token)
+            if exists ~= false then
+                if exists == nil then answered = false end
+                tokens[#tokens + 1] = token
+            end
         end
     end
     tokens[#tokens + 1] = "player"   -- you, in either group shape, exactly once
 
-    cachedTokens = tokens
+    if answered then cachedTokens = tokens end
     return tokens
 end
 Tattle.GroupUnitTokens = GroupUnitTokens
@@ -640,26 +864,43 @@ local function GroupTargetEntries()
     if cachedTargetEntries then return cachedTargetEntries end
 
     local entries = {}
-    local count = GetNumGroupMembers()
-    if IsInRaid() then
+    local memberCount = GroupMemberCountAnswer()
+    local count = memberCount or 0
+    local inRaid = IsInRaidAnswer()
+    local answered = (memberCount ~= nil) and (inRaid ~= nil)
+    if inRaid then
         for i = 1, count do
             local owner = "raid" .. i
             -- Your own index is in this range, and a watcher list that names you
             -- looking at yourself is noise, not information.
-            if UnitExists(owner) and not IsYou(owner) then
+            local exists = UnitExistsAnswer(owner)
+            if exists == nil then answered = false end
+            -- The same three-way rule as GroupUnitTokens, and the same reason to keep it
+            -- out of the cache. What your own index does in *this* list is worse than
+            -- duplication: an entry is { owner, owner .. "target" }, so keeping your
+            -- current raid index means asking whether *your own* target is you - and a
+            -- healer who self-targeted during the pull is printed as somebody targeting
+            -- them.
+            local you = IsYouAnswer(owner)
+            if you == nil then answered = false end
+            if exists ~= false and you == false then
                 entries[#entries + 1] = { owner = owner, target = owner .. "target" }
             end
         end
     else
         for i = 1, math_min(count, 4) do
             local owner = "party" .. i
-            if UnitExists(owner) then
+            local exists = UnitExistsAnswer(owner)
+            if exists == nil then answered = false end
+            if exists ~= false then
                 entries[#entries + 1] = { owner = owner, target = owner .. "target" }
             end
         end
     end
 
-    cachedTargetEntries = entries
+    -- See GroupUnitTokens: a list built over a refusal is not cached, or a bad moment
+    -- becomes the watch list for the rest of the instance.
+    if answered then cachedTargetEntries = entries end
     return entries
 end
 Tattle.GroupTargetEntries = GroupTargetEntries
@@ -699,8 +940,7 @@ local function GroupMemberTargetOf(unitToken)
     local targetToken = TargetTokenOf(unitToken)
     if not targetToken then return nil end
 
-    local ok, exists = pcall(UnitExists, targetToken)
-    if not (ok and exists) then return nil end
+    if UnitExistsAnswer(targetToken) ~= true then return nil end
 
     -- You first: it is the answer that matters most and it costs one call.
     if IsSameUnit(targetToken, "player") then return "player" end
@@ -746,35 +986,6 @@ Tattle.GroupMemberTargetOf = GroupMemberTargetOf
 -- checks, display - works from unit tokens, so the resolution happens once here
 -- rather than in each caller.
 
--- An API looked up at the moment it is called. Several of these were added, renamed
--- or removed across 11.x and 12.x, and "this build does not have it" has to come out
--- as itself rather than as a nil that a caller reads as an answer.
-local function ApiNamed(...)
-    for i = 1, select("#", ...) do
-        local candidate = _G[select(i, ...)]
-        if type(candidate) == "function" then return candidate end
-    end
-    return nil
-end
-
--- A boolean the client actually answered with, or nil when it refused, said nothing,
--- or handed back a secret value that an `if` may not test. type() calls a secret
--- boolean "boolean", so attempting the comparison is the only way to tell them apart.
-local function ReadableBool(value)
-    if type(value) ~= "boolean" then return nil end
-    if not pcall(SelfCompare, value) then return nil end
-    return value
-end
-
--- A call that answered, paired with the boolean it answered with - preserving *false* as an
--- answer. Every "did the client say no" question in this file has to keep three outcomes
--- apart (yes / no / would not say), and `ok and ReadableBool(x) or nil` collapses the last
--- two into one, which is how "refused" and "answered no" end up meaning the same thing.
-local function BooleanAnswer(callSucceeded, answer)
-    if not callSucceeded then return nil end
-    return ReadableBool(answer)
-end
-
 -- "Did this unit's spell target me?" 12.0.0 added this as `UnitIsSpellTarget` and
 -- the 12.1.x docs know only `PlayerIsSpellTarget`; which one a build carries is not
 -- something an addon can look up, so both spellings are tried.
@@ -786,7 +997,6 @@ local function SpellTargetIsPlayer(unitToken)
     if not ok then return nil end
     return ReadableBool(answer)
 end
-Tattle.SpellTargetIsPlayer = SpellTargetIsPlayer
 
 -- Whether this client is willing to show the target's name for this unit's cast.
 -- The docs put no secrecy flag on this one, which makes it the gate rather than the
@@ -800,7 +1010,6 @@ local function ShouldShowSpellTargetName(unitToken)
     if not ok then return nil end
     return ReadableBool(answer)
 end
-Tattle.ShouldShowSpellTargetName = ShouldShowSpellTargetName
 
 -- The name the client puts on this unit's cast, unexamined and on purpose: it may be
 -- a secret string, and a caller that wants it has to prove it printable with
@@ -823,7 +1032,6 @@ local function SpellTargetName(unitToken)
     if valueType == "nil" or valueType == "boolean" or valueType == "number" then return nil end
     return name
 end
-Tattle.SpellTargetName = SpellTargetName
 
 -- The sanctioned comparison, when this build has one, asked in both argument orders
 -- because it is not documented as caring which side is which. A refusal says nothing
@@ -864,7 +1072,12 @@ local function GroupTokenForName(name)
     -- hands the value to the client and accepts its answer or its refusal.
     if name == nil then return nil end
     local plain = PlainText(name)
-    local lowered = plain and string_lower(plain) or nil
+    -- Spelled out rather than `plain and string_lower(plain) or nil`: that idiom is this
+    -- file's documented trap, and here it happens to be harmless because an empty string is
+    -- truthy in Lua -- which is precisely the kind of correct this file has been wrong about
+    -- before.
+    local lowered = nil
+    if plain then lowered = string_lower(plain) end
     for _, token in ipairs(GroupUnitTokens()) do
         local memberName = GetUnitShortName(token)
         if lowered then
@@ -873,14 +1086,13 @@ local function GroupTokenForName(name)
             -- The name we were given is a secret value. The member's name may be one
             -- too, and asking the client to compare two values it hid from us is
             -- exactly the question it is allowed to refuse; that is why a refusal is
-            -- skipped rather than treated as a negative.
-            local ok, theirName = pcall(UnitName, token)
-            if ok and ClientSaysSameName(name, theirName) then return token end
+            -- skipped rather than treated as a negative (UnitNameAnswer answers nil for
+            -- "refused", and ClientSaysSameName reports nil as no answer, not as "no").
+            if ClientSaysSameName(name, UnitNameAnswer(token)) then return token end
         end
     end
     return nil
 end
-Tattle.GroupTokenForName = GroupTokenForName
 
 -- Whom a cast was pointed at: the unit token, and how that was learned.
 --
@@ -917,17 +1129,29 @@ local function CastTargetOf(unitToken)
 end
 Tattle.CastTargetOf = CastTargetOf
 
--- Group members whose current target is you, by short name. Empty means "none
--- that we can read", not "nobody": see GroupTargetEntries.
+-- Group members whose current target is you, by short name, and the count of members this
+-- client would not answer for. Empty names with no refusals means "none that we can read",
+-- not "nobody": see GroupTargetEntries and the note in Silencer's BuildText. Pass nothing
+-- for `entries` to get the core's own current roster - which is what the watch list does,
+-- because a module that keeps its own copy of the roster cannot see a change the core's
+-- cache already dropped while the module was gated off.
 local function WatcherNames(entries)
     local names = {}
+    local refused = 0
     for _, entry in ipairs(entries or GroupTargetEntries()) do
-        local ok, isMe = pcall(UnitIsUnit, entry.target, "player")
-        if ok and isMe then
+        -- `== true`, not `if ok and isMe`: the raw truthiness idiom tests whatever the
+        -- client answered with, and a refusal is a third answer, not a no. Counted rather
+        -- than dropped: a client that would not say whether three members were looking at
+        -- you is not a client that saw nobody looking at you (rule 6 - a list has the same
+        -- obligation as a name).
+        local looking = UnitIsUnitAnswer(entry.target, "player")
+        if looking == true then
             names[#names + 1] = GetUnitShortName(entry.owner) or "someone"
+        elseif looking == nil then
+            refused = refused + 1
         end
     end
-    return names
+    return names, refused
 end
 Tattle.WatcherNames = WatcherNames
 
@@ -950,6 +1174,11 @@ local function CanAccessValueApi()
     return predicate
 end
 
+-- "Is `value` true?", asked where a hidden value may be asked at all: inside the caller's
+-- pcall. Reused rather than written as `pcall(function() return answer == true end)`, which
+-- built a fresh closure per aura read on a path that walks the whole raid twice a second.
+local function IsTrueAnswer(value) return value == true end
+
 local function ValueIsReadable(value)
     if value == nil then return false end
     local canAccessValue = CanAccessValueApi()
@@ -966,7 +1195,7 @@ local function ValueIsReadable(value)
             -- in the function whose whole job is telling a refusal from an answer, and it made
             -- a hidden aura count as a protected member. Caught by the harness only once two
             -- secrecy surfaces were made to disagree with each other.
-            if pcall(function() return answer == true end) then return answer == true end
+            if pcall(IsTrueAnswer, answer) then return answer == true end
         end
     end
     return (pcall(tostring, value)) ~= false
@@ -1007,7 +1236,16 @@ local function AuraReadOutcome(unitToken, nameSet, auraFilter)
         elseif aura == nil then
             answered = true                       -- an ordinary "no such aura"
         elseif ValueIsReadable(aura) then
-            answered, has = true, true            -- an ordinary "yes, this one"
+            -- An ordinary "yes, this one", which is the whole answer about this member:
+            -- there is no reason to keep asking about the other watched names. Today there
+            -- is never another one to ask -- the crafted and uncrafted Mk3 apply one aura
+            -- under one spell name, so this set holds a single key and the walk stops by
+            -- running out (a harness check asserts that fact, and would notice if a client
+            -- split it). The early return is here for the case the spell-ID editor can
+            -- create: a player who adds a second watched aura ID, at which point a protected
+            -- member is asked once per sweep instead of once per watched aura, on a list
+            -- that is painted for every member of the raid.
+            return true, true
         else
             -- A value that exists and may not be read. The client is saying there is
             -- something here without saying what, which is a refusal wearing different
@@ -1028,7 +1266,6 @@ local function UnitHasAnyAura(unitToken, nameSet, auraFilter)
     if answered and has then return true end
     return false
 end
-Tattle.UnitHasAnyAura = UnitHasAnyAura
 
 -- Who carries nameSet, and which members this client would not tell us about.
 --
@@ -1242,9 +1479,12 @@ Tattle.SilencerCheatClause = SilencerCheatClause
 -- a plain token; "not known" reads as "not in combat" so the gate can only ever
 -- skip work, never swallow a warning.
 local function UnitInCombat(unitToken)
-    if not unitToken or not UnitAffectingCombat then return false end
-    local ok, inCombat = pcall(UnitAffectingCombat, unitToken)
-    return (ok and inCombat) and true or false
+    if not unitToken then return false end
+    -- "Not known" reads as "not in combat", so the gate can only ever skip work when it
+    -- is sure, never swallow a warning because the client shrugged. BooleanAnswer rather
+    -- than the old `(ok and inCombat) and true or false`, which tested the answer's
+    -- truthiness -- the one thing a value the client hid may not be asked.
+    return UnitAffectingCombatAnswer(unitToken) == true
 end
 Tattle.UnitInCombat = UnitInCombat
 
@@ -1291,6 +1531,86 @@ local function IAmInCombat()
 end
 Tattle.IAmInCombat = IAmInCombat
 
+-- ============================================================================
+-- The idle gate, and the timers that have to obey it
+-- ============================================================================
+--
+-- "Tattle is idle while you fight" was, up to beta.3, a rule the *event dispatcher*
+-- obeyed -- and the dispatcher is only one of the ways code in this addon gets run.
+-- The watch list refreshed from a `C_Timer.NewTicker`, and a timer callback never
+-- passes through the dispatcher: a beta.3 install spent an entire Mythic+ key sweeping
+-- the group's auras and rewriting the list twice a second. That is asking questions of
+-- a client in the one context where it answers them with refusals, from a callback
+-- nobody wraps in pcall -- which is exactly what "Tattle threw LUA errors
+-- mid-encounter" looks like from the player's side, with nothing in /tattle status
+-- because no module ever failed. The rule belongs here, where a timer, an event, and a
+-- hand-driven call from the config panel all answer the same question.
+
+-- True when Tattle does nothing at all: switched off, or you are fighting. During
+-- combat the addon is not "degraded", it is not usable information: whatever it could
+-- show was gathered before the pull, and whatever it could ask will be refused.
+local function ShouldStayQuiet()
+    if not (TattleDB and TattleDB.enabled) then return true end
+    return IAmInCombat()
+end
+Tattle.ShouldStayQuiet = ShouldStayQuiet
+
+-- The master switch, in one place. Flipping it is not only a settings write: whatever
+-- the addon had put on screen has to go away (or come back) the moment the switch moves,
+-- and a module whose only refresh path is gated by that switch cannot do it itself -- the
+-- tick that would have hidden the watch list is the tick the switch just stopped. Before
+-- beta.4 the ticker kept running while the addon was off, which is the only reason
+-- "/tattle off hid the list" ever worked.
+function Tattle.SetEnabled(value)
+    TattleDB.enabled = value and true or false
+    Tattle.NotifyIdleChanged()
+    return TattleDB.enabled
+end
+
+-- Asked for at the call site, for the reason every other API in this file is: a
+-- load-time capture of C_Timer is an absence no harness can reach.
+local function TimerApi(method)
+    local timers = _G.C_Timer
+    local create = timers and timers[method]
+    if type(create) ~= "function" then return nil end
+    return create
+end
+
+local function RunIfAwake(fn, mustRunWhileQuiet)
+    if ShouldStayQuiet() and not mustRunWhileQuiet then return end
+    local ok, err = pcall(fn)
+    if not ok then
+        -- The client catches an error in a timer callback, shows the bubble, and keeps
+        -- the timer running. So an unwrapped callback that throws is an error bag every
+        -- single interval and a problem /tattle status never mentions. Same rule as
+        -- CallModule on the event path, for the half of the addon that is not events.
+        Tattle.ReportProblem("a Tattle timer callback failed", err)
+    end
+end
+
+-- One-shot timer, gated and isolated. `opts.mustRunWhileQuiet` marks the callback that
+-- *removes* something rather than does something: the screen alert's fade-out. Gate that
+-- one and an alert shown a moment before the pull sits on the player's screen through
+-- the whole fight, which is the opposite of idle. Everything that asks the client a
+-- question is gated by default, and the exception has to be written out by the caller.
+function Tattle.After(delay, fn, opts)
+    local create = TimerApi("NewTimer")
+    if not create then return nil end
+    local mustRunWhileQuiet = (opts and opts.mustRunWhileQuiet) == true
+    return create(delay, function() RunIfAwake(fn, mustRunWhileQuiet) end)
+end
+
+-- Repeating refresh, same gate and same isolation. Built on NewTicker rather than
+-- After so the caller gets a Cancel() handle: the watch list tears its ticker down when
+-- the option is unticked, and a ticker that keeps firing after that is a sweep of a
+-- feature nobody switched on.
+function Tattle.NewTicker(interval, fn, opts)
+    local create = TimerApi("NewTicker")
+    if not create then return nil end
+    local mustRunWhileQuiet = (opts and opts.mustRunWhileQuiet) == true
+    return create(interval, function() RunIfAwake(fn, mustRunWhileQuiet) end)
+end
+
 -- Settings for a module (enabled, scope, alerts). nil-safe.
 function Tattle.GetModuleSettings(moduleId)
     return (TattleDB and TattleDB.modules and TattleDB.modules[moduleId]) or nil
@@ -1334,16 +1654,14 @@ local function ScopeDrops(moduleId, casterToken, targetTokens)
     if not settings or settings.scope ~= "self" then return false end
 
     if casterToken then
-        local ok, isMe = pcall(UnitIsUnit, casterToken, "player")
-        if ok and isMe then return false end
+        if IsYou(casterToken) then return false end
     end
 
     -- No victims identified: unknown, and unknown is not evidence of innocence.
     if not targetTokens or #targetTokens == 0 then return false end
 
     for _, token in ipairs(targetTokens) do
-        local ok, isMe = pcall(UnitIsUnit, token, "player")
-        if ok and isMe then return false end
+        if IsYou(token) then return false end
     end
     return true
 end
@@ -1378,7 +1696,6 @@ local function WatchSpellNames(nameSet)
         if plain then watchedSpellNames[plain] = true end
     end
 end
-Tattle.WatchSpellNames = WatchSpellNames
 
 -- The name a spell ID reports, exactly as the client reports it -- which in
 -- restricted content means a *secret* name, safe to hand to another API and not safe
@@ -1499,18 +1816,24 @@ function Tattle.ResolveChatChannel(requested)
         return requested
     end
 
-    if not IsInRaid() then
-        -- Only a party (SendAlert has already ruled out being solo). "Raid"
-        -- goes nowhere here, so deliver it on the channel that exists.
+    if IsInRaidAnswer() ~= true then
+        -- Only a party (SendAlert has already ruled out being solo), and "this client
+        -- would not say" lands here too: "Raid" goes nowhere in a party, and a refused
+        -- read is not evidence of a raid. `not IsInRaid()` read a refusal as a party by
+        -- accident; `~= true` says so on purpose.
         return "PARTY"
     end
 
     -- In a plain raid both requests are left alone: the client maps "Party"
     -- onto the group channel there, and "Raid" is exactly right.
-    if not LE_GROUP_TYPE_RAID then return requested end
+    local groupType = LE_GROUP_TYPE_RAID
+    if not groupType then return requested end
 
-    local ok, normalRaid = pcall(IsInRaid, LE_GROUP_TYPE_RAID)
-    if ok and not normalRaid then
+    local api = ApiNamed("IsInRaid")
+    if not api then return requested end
+    -- Asked as AskYesNo because a group-type query answers nil for "not that kind of
+    -- group", and a nil is the no this branch wants, not a refusal.
+    if AskYesNo(api, groupType) == false then
         -- LFR / flex raid: it runs its own instance channel, and a plain "Raid"
         -- or "Party" send there vanishes without an error. INSTANCE_CHAT is the
         -- channel its members are actually listening on.
@@ -1540,7 +1863,6 @@ local function ChatMessagingRestricted()
     if not ok then return false end
     return ReadableBool(answer) == true
 end
-Tattle.ChatMessagingRestricted = ChatMessagingRestricted
 
 -- The alert API: route one sentence to the channels this module has switched
 -- on. A module speaking *about a cast* goes through AlertForCast below instead, which
@@ -1597,16 +1919,21 @@ local function SendAlert(message, moduleId, opts)
             -- channel. Console and screen may still carry it for the player alone.
             DebugPrint("Chat suppressed: message holds a value the client hides")
         else
-            C_Timer.After(0.1, function()
-                local ok, err = pcall(SendChatMessage, message, channel)
+            Tattle.After(0.1, function()
+                local send = ApiNamed("SendChatMessage")
+                if not send then return end
+                local ok, err = pcall(send, message, channel)
                 if not ok then DebugPrint("Chat send failed:", err) end
             end)
         end
     end
 
     if alerts.audio and alerts.audioFile and not (opts and opts.sound == false) then
-        local ok, err = pcall(PlaySound, alerts.audioFile)
-        if not ok then DebugPrint("Sound failed:", err) end
+        local sound = ApiNamed("PlaySound")
+        if sound then
+            local ok, err = pcall(sound, alerts.audioFile)
+            if not ok then DebugPrint("Sound failed:", err) end
+        end
     end
 
     if alerts.screen and Tattle.ScreenAlert then
@@ -1655,6 +1982,37 @@ local function CallModule(module, moduleId, event, ...)
     end
 end
 
+-- Run one of the login steps that must not be able to abort the rest of login.
+-- `CallModule` isolates a module's event handler for the same reason; these steps are
+-- worse, because they run before `addonReady` is set, and an error escaping one of them
+-- leaves the addon loaded, its frames registered, and its dispatcher permanently closed
+-- -- with nothing in /tattle status, because the code that reports problems had not run
+-- yet. `SendAlert`/`RegisterInterfaceOptions` is one of them, and it is the one that made
+-- this necessary.
+local function TryLoginStep(label, fn, ...)
+    if not fn then return end
+    local ok, err = pcall(fn, ...)
+    if not ok then Tattle.ReportProblem(label, err) end
+end
+
+-- Wake every module that asked to be woken when the addon's idle state moved. Synthetic
+-- event name, dispatched by hand: it never reaches the client's event frame, and a module
+-- that lists it in `quietEvents` cannot tell it apart from the combat transitions it sits
+-- beside -- which is the point, because from the module's side they are the same question
+-- ("is Tattle allowed to be showing things right now?") arriving from different directions.
+local IDLE_EVENT = "TATTLE_IDLE_CHANGED"
+
+function Tattle.NotifyIdleChanged()
+    local listeners = quietModuleEvents[IDLE_EVENT]
+    if not listeners then return end
+    for _, moduleId in ipairs(listeners) do
+        local module = Tattle.modules[moduleId]
+        if module and module.onEvent then
+            CallModule(module, moduleId, IDLE_EVENT)
+        end
+    end
+end
+
 Tattle.eventFrame:SetScript("OnEvent", function(_, event, ...)
     if event == "PLAYER_REGEN_DISABLED" or event == "PLAYER_REGEN_ENABLED"
         or event == "PLAYER_ENTERING_WORLD" then
@@ -1699,9 +2057,22 @@ Tattle.eventFrame:SetScript("OnEvent", function(_, event, ...)
 
         RebuildModuleListeners()
 
-        if Tattle.ScreenAlert then Tattle.ScreenAlert:Initialize() end
-        if Tattle.Config then Tattle.Config:BuildModuleTabs() end
-        if Tattle.Config then Tattle.Config:RegisterInterfaceOptions() end
+        -- Isolated, and in the order that keeps the most working if one of them throws.
+        -- These three used to run bare, before `addonReady`, so a raise in any of them --
+        -- and the beta's `Settings.Close` crash two hundred lines into Config.lua is proof
+        -- that client-owned UI helpers do throw -- closed the dispatcher for the session:
+        -- an addon that printed its load line, held its settings, and never said a word
+        -- about a cast again. A failed step now costs that one feature and is named.
+        if Tattle.ScreenAlert then
+            TryLoginStep("the screen alert could not be set up",
+                Tattle.ScreenAlert.Initialize, Tattle.ScreenAlert)
+        end
+        if Tattle.Config then
+            TryLoginStep("the config panel's module tabs could not be built",
+                Tattle.Config.BuildModuleTabs, Tattle.Config)
+            TryLoginStep("Tattle was not added to the client's settings list",
+                Tattle.Config.RegisterInterfaceOptions, Tattle.Config)
+        end
 
         addonReady = true
         print("Tattle v" .. Tattle.VERSION .. " loaded. Type /tattle to configure, or /tattle probe to see what your client exposes.")
@@ -1716,8 +2087,27 @@ Tattle.eventFrame:SetScript("OnEvent", function(_, event, ...)
     end
 
     if not addonReady then return end
-    if not TattleDB or not TattleDB.enabled then return end
-    if IAmInCombat() then return end   -- you are fighting: this addon says nothing
+
+    -- Events a module asked to see while the addon is idle, dispatched ahead of the
+    -- gates below. The PLAYER_REGEN pair is why this exists: telling a module "you are
+    -- fighting, say nothing" and then dropping the very event that says it is a list
+    -- that stays on screen for the whole fight. The core's own combat-state refresh ran
+    -- at the top of this handler, so a hook reading Tattle.ShouldStayQuiet() here is
+    -- reading the state this transition just produced, not the one before it.
+    local quietListeners = quietModuleEvents[event]
+    if quietListeners then
+        for _, moduleId in ipairs(quietListeners) do
+            local module = Tattle.modules[moduleId]
+            if module and module.onEvent then
+                CallModule(module, moduleId, event, ...)
+            end
+        end
+    end
+
+    -- Switched off, or you are fighting: the addon does nothing, asks nothing, and says
+    -- nothing. One predicate rather than two checks here, so the event path and every
+    -- timer in the addon cannot drift into meaning different things by "idle".
+    if ShouldStayQuiet() then return end
     if not IsGrouped() then return end  -- grouped only, bail early
 
     -- Cast events are filtered here, once, before any module is woken.

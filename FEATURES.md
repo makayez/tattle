@@ -43,10 +43,20 @@ The fourth module (`Modules/Silencer.lua`) owns the aura that blocks the other t
 2. **Optional on-screen watch list** (off by default)
    - Lists the group's Neural Silencer wearers - or says it was not told. In restricted content the aura read is refused rather than answered, and an empty sweep and a refused one are different facts: `Neural Silencer: Unknown (+2 hidden by the client)`, or `Donut (+1 hidden by the client)` when part of the group is readable. It never prints "nobody" over a wall of refusals
    - Optionally lists which group members currently have **you** targeted, from the `<member>target` tokens
-   - Drag-positioned with "Reposition List" on its tab, exactly like the screen alert
-   - Costs a couple of small group sweeps per second while visible (`UNIT_AURA` / `UNIT_TARGET` plus a 0.5 s timer, throttled). Nothing runs per frame, and the text is only rewritten when it actually changes
-   - Hides itself when you leave the group or type `/tattle off`, and its timer stops when you untick it
-   - "Targeting you" is only as good as the client's willingness to tell you other players' targets - `/tattle probe` prints what it can read
+   - Drag-positioned with "Reposition List" on its tab, exactly like the screen alert. Closing
+     the options window - by its X or otherwise - counts as "done": the preview was never meant
+     to outlive the window that opened it, and while it thinks somebody is holding the list it
+     cannot repaint, which is how the sample names used to stay on screen indefinitely
+   - Costs a couple of small group sweeps per second while visible (`UNIT_AURA` / `UNIT_TARGET` plus a 0.5 s timer, throttled). Nothing runs per frame, and the text is only rewritten when it actually changes. The wearer sweep is only made when the wearers line is switched on; the "targeting you" line is a target read, not an aura read, and costs what it costs
+   - **Gone while you fight.** During combat the list is hidden and the timer does not sweep at all: anything it could have shown was gathered before the pull, and inside a key the aura reads it would need are the ones the client refuses. It comes back on the moment combat ends, and also hides itself when you leave the group or type `/tattle off`. Its timer stops when you untick it
+   - **Off means off, at every switch.** Unticking the *module* on its tab hides the list, stops
+     the sweep and cancels the timer at the click - not at the next refresh, and not not at all,
+     which is what earlier versions managed: the list stayed painted and the raid's auras kept
+     being read twice a second for a module that `/tattle status` reported as OFF. A module
+     switched off any other way (a saved variable from last night, a profile change) puts its
+     list away too
+   - "Targeting you" is only as good as the client's willingness to tell you other players' targets - `/tattle probe` prints what it can read. When it can name nobody the line reads **"Targeting you: none we can see"**, never "nobody": an empty list means either that nobody is looking or that this client was told no group targets at all, and those are different claims. When the client *refuses* the question the line counts what it could not ask - "Unknown (+2 hidden by the client)" - the same way the wearers line does
+   - **The roster is the core's, not the list's.** The watcher line reads the group as it is *now*, so a raid that re-indexes during a fight (somebody disconnects, everyone above them shifts up) does not leave it describing last night's raid. An earlier version kept its own copy of the member tokens and rebuilt it on a roster event - and roster events are dropped while you fight, which is how a healer who self-targeted ended up drawn as somebody targeting them
 
 ## Alert System
 
@@ -112,6 +122,12 @@ Access via: `/tattle` → "Screen warning" → "Configure..." button
 - Click "Reposition Alert" button
 - Drag the preview frame to desired location
 - Click "Done Repositioning" to save
+- Starting to reposition takes any alert that is currently on screen off the screen: it and its
+  fade timer belonged to the alert, and a timer armed for it used to fire three seconds into
+  dragging and hide the frame under your cursor
+- Closing the options window while the preview is up takes the preview down with it. The preview
+  has no reason to outlive the window that opened it, and while its mouse was enabled it
+  swallowed clicks inside its rectangle for the rest of the session
 - Position saved per character
 - Default: Top center of screen
 
@@ -185,7 +201,7 @@ Access via: `/tattle` command
 ### Detection Flow
 1. Player in your group casts Swapblaster, Life Grip or Rescue
 2. A unit cast event fires (`COMBAT_LOG_EVENT_UNFILTERED` no longer exists in 12.x)
-3. Tattle filters it (is the spell watched? is the caster in your group? does the scope allow it?)
+3. Tattle filters it (is the spell watched? is the caster in your group? does the scope allow it?) - a cast the scope drops is finished business, not a pending question: it consumes its own cast record, so it cannot be reported later as the outcome of something else
 4. The module resolves the secret spell ID to a spell name and matches it
 5. For Life Grip and Rescue, the module scans group auras to name the victim
 6. Module formats alert message
@@ -243,7 +259,7 @@ A: Yes! Open screen config, click "Reposition Alert", drag it, click "Done".
 A: Not yet, but the architecture supports it. Easy to add if requested.
 
 **Q: Will this cause lag?**
-A: No. Heavily optimized with localized globals, efficient filtering, and minimal processing. The optional watch list is the only recurring work: a couple of small group aura/target sweeps a second while it is visible, throttled, with no per-frame code and no rewrite when the text has not changed.
+A: No. The optional watch list is the only recurring work: a couple of small group aura/target sweeps a second while it is visible, throttled, with no per-frame code and no rewrite when the text has not changed - and none at all while you are fighting, when the list is hidden and nothing is asked of the client. Client APIs are looked up at the moment they are called (that costs a table index, and buys the ability to run on a build missing one), and nothing runs per frame anywhere in the addon.
 
 **Q: Can I see who is targeting me?**
 A: Turn on "List group members targeting you" on the Silencers tab. It reads each group member's target token, which your client may or may not be told about - `/tattle probe` prints what it can actually read, so you can tell "nobody is targeting me" from "my client cannot see it".

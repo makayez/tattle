@@ -6,11 +6,17 @@ local _, Tattle = ...
 
 local string_format = string.format
 local pcall = pcall   -- every cast-window read goes through it
-local ipairs = ipairs
 local type = type
-local GetTime = GetTime
-local UnitCastingInfo = UnitCastingInfo
-local UnitChannelInfo = UnitChannelInfo
+local GetTime = GetTime          -- the stub's GetTime reads a clock upvalue, so a local
+                                 -- alias still follows /tattle's test clock; an API alias
+                                 -- below would not, which is the difference
+-- UnitCastingInfo / UnitChannelInfo are deliberately NOT captured here. They were, and
+-- `if not getter then return nil end` in CastWindowSeconds was unreachable with a load-time
+-- capture: the local was either a function for the life of the session or nil for the life
+-- of the session, so "this client has no cast-window API" could not be executed by any
+-- test. It answers a player-visible sentence (a channel with no window to measure says "cast
+-- ended", not "was cut short"), which is exactly the kind of claim this project only trusts
+-- after a machine has watched it happen.
 
 local MODULE_ID          = "swapblaster"
 local MODULE_NAME        = "Swapblaster Detector"
@@ -122,7 +128,7 @@ end
 -- nil is still fine - an instant spell or a restricted API call - and means "cannot
 -- tell", which the caller says out loud rather than guessing at.
 local function CastWindowSeconds(unitToken, channelled)
-    local getter = channelled and UnitChannelInfo or UnitCastingInfo
+    local getter = Tattle.ApiNamed(channelled and "UnitChannelInfo" or "UnitCastingInfo")
     if not getter then return nil end
     local ok, _, _, _, startTime, endTime = pcall(getter, unitToken)
     if ok and type(startTime) == "number" and type(endTime) == "number"
@@ -132,13 +138,6 @@ local function CastWindowSeconds(unitToken, channelled)
     return nil
 end
 
--- A channeled cast that stopped early was cut short, not completed. Without a
--- known window we cannot tell, and the caller says so plainly instead of guessing.
--- Both sides of this comparison are in seconds: GetTime() is, and
--- CastWindowSeconds converts the client's milliseconds. A 0.35 s slack absorbs the
--- stop event landing a moment before the nominal end of the channel - which is what
--- the channel was always going to do - without being so wide that a cast interrupted
--- at half its length counts as finished.
 -- " on Pancakes" / " at you" / "". The empty string is the honest answer on a
 -- client that was not told other players' targets: the sentence then reads exactly
 -- as it did before the victim was knowable at all.
@@ -191,6 +190,13 @@ local function LandingPhrase(cast)
     return AimingClause(cast)
 end
 
+-- A channeled cast that stopped early was cut short, not completed. Without a
+-- known window we cannot tell, and the caller says so plainly instead of guessing.
+-- Both sides of this comparison are in seconds: GetTime() is, and
+-- CastWindowSeconds converts the client's milliseconds. A 0.35 s slack absorbs the
+-- stop event landing a moment before the nominal end of the channel - which is what
+-- the channel was always going to do - without being so wide that a cast interrupted
+-- at half its length counts as finished.
 local function FinishedAsExpected(cast)
     if not cast.duration then return nil end
     return (GetTime() - cast.startedAt) >= (cast.duration - 0.35)

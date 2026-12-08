@@ -14,7 +14,6 @@
 local _, Tattle = ...
 
 local string_format = string.format
-local ipairs = ipairs
 
 -- What this addon listens for on a spell that has no visible cast time. START is
 -- kept because a slow variant of either spell would still be worth hearing about
@@ -94,19 +93,31 @@ local function MakeGripModule(spec)
             -- Deliberately does not require a preceding START: neither spell sends
             -- one, because neither spell has a cast time.
             local passengers = Passengers(unitToken)
+
+            -- The record is consumed *here*, above the scope decision, not below it. A
+            -- START gets armed precisely because its passenger is still unknown, and the
+            -- landing is where the passenger becomes known - so "your scope is only me and
+            -- this landed on someone else" is a decision about the cast this record
+            -- belongs to, and that cast is now over. Left armed, it speaks for the *next*
+            -- thing this unit does: a later cast this module never saw begin is announced
+            -- under a record whose alert has already fired, and AlertForCast then
+            -- suppresses the sound because that record has already been loud - so the
+            -- player gets a silent message naming a person for a cast nothing can evidence
+            -- (rule 6). Read before clearing, so the sentences below still know whether the
+            -- START made the noise; moving only the clear and leaving the read below it is
+            -- wrong in the other direction, and the suite says so by name.
+            local armed = armedCasts[unitToken]
+            armedCasts[unitToken] = nil
+
             if Tattle.ScopeDrops(MODULE_ID, unitToken, passengers) then
                 Tattle.DebugPrint(action, "not reported: your scope is \"only me\" and this landed on someone else:", sourceName)
                 return
             end
 
-            -- Taken before it is cleared: whichever sentence goes out next is the
-            -- outcome of the START this unit is armed for, and the START made the
-            -- noise if there was one. Neither of these spells has a cast time, so in
-            -- practice `armed` is nil here and the landing is the first thing the
-            -- player hears -- which is the case that should be loud.
-            local armed = armedCasts[unitToken]
-            armedCasts[unitToken] = nil
-
+            -- Whichever sentence goes out next is the outcome of the START this unit was
+            -- armed for, and the START made the noise if there was one. Neither of these
+            -- spells has a cast time, so in practice `armed` is nil here and the landing is
+            -- the first thing the player hears -- which is the case that should be loud.
             if passengers[1] then
                 -- Someone is wearing the aura, so the move landed and nothing
                 -- blocked it; a Neural Silencer note here would be noise. The

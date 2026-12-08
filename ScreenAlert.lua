@@ -11,8 +11,8 @@ local ScreenAlert = {}
 Tattle.ScreenAlert = ScreenAlert
 
 local CreateFrame = CreateFrame
-local C_Timer = C_Timer
 local UIParent = UIParent
+local tonumber = tonumber
 local type = type
 local pairs = pairs
 
@@ -38,6 +38,12 @@ local DEFAULT_POSITION = { point = "TOP", relativePoint = "TOP", xOffset = 0, yO
 
 local alertFrame = nil
 local activeTimer = nil
+-- Whether the player is holding the preview frame right now. The config panel asks on the
+-- way out, because the preview is built to stay up until "Done Repositioning" is clicked and
+-- nothing else takes it down: closing the window by its X used to leave it on screen with the
+-- mouse enabled, swallowing clicks in its rectangle for the rest of the session (or until the
+-- panel was reopened and the button pressed).
+local dragMode = false
 
 -- ============================================================================
 -- Settings
@@ -160,11 +166,15 @@ function ScreenAlert:Show(message)
     frame.text:SetText(message)
     frame:Show()
 
-    local duration = TattleDB.screenAlert.duration
-    activeTimer = C_Timer.NewTimer(duration, function()
+    local duration = tonumber(TattleDB.screenAlert.duration) or DEFAULTS.duration
+    -- mustRunWhileQuiet because this callback takes something away rather than doing
+    -- something: gate it and an alert shown a moment before the pull sits on the player's
+    -- screen for the whole fight. Everything else the addon schedules on a timer asks the
+    -- client a question, and those are gated by default.
+    activeTimer = Tattle.After(duration, function()
         frame:Hide()
         activeTimer = nil
-    end)
+    end, { mustRunWhileQuiet = true })
 end
 
 function ScreenAlert:Hide()
@@ -181,6 +191,15 @@ end
 
 function ScreenAlert:EnableDragMode()
     local frame = CreateAlertFrame()
+
+    -- Take down any alert still on screen first -- which also cancels its fade timer.
+    -- That timer used to outlive the preview: an alert raised a few seconds before
+    -- "Reposition" was clicked hid this frame mid-drag, under the player's cursor, and a
+    -- StopMovingOrSizing on a frame that is no longer visible saves a position nobody was
+    -- looking at. Hide is the method that does both halves, and this is the call site that
+    -- needed it.
+    ScreenAlert:Hide()
+
     frame:EnableMouse(true)
     frame:RegisterForDrag("LeftButton")
     frame:SetScript("OnDragStart", function(self)
@@ -192,13 +211,23 @@ function ScreenAlert:EnableDragMode()
     end)
 
     -- Yellow and visible for the duration of the drag, whatever the settings say.
+    dragMode = true
     frame.bg:Show()
     frame.bg:SetColorTexture(1, 1, 0, 0.3)
     frame.text:SetText("Drag to reposition\nScreen alerts will appear here")
     frame:Show()
 end
 
+-- True while the drag preview is up. Asked by the config panel so it can take the preview
+-- down when the window closes without "Done Repositioning" - and asked rather than assumed,
+-- because DisableDragMode hides the frame, and hiding it every time a player closes a config
+-- window would take a live alert off the screen.
+function ScreenAlert:IsDragging()
+    return dragMode == true
+end
+
 function ScreenAlert:DisableDragMode()
+    dragMode = false
     if not alertFrame then return end
 
     alertFrame:EnableMouse(false)

@@ -19,7 +19,8 @@ local _, Tattle = ...
 local Config = Tattle.Config
 
 local CreateFrame = CreateFrame
-local C_Timer = C_Timer
+-- No C_Timer here: see Persist below. `Tattle.After` is where a scheduled callback gets its
+-- pcall and its idle gate, and a file that calls the client's timer directly gets neither.
 local _G = _G
 local tonumber = tonumber
 local tostring = tostring
@@ -158,7 +159,12 @@ function Config.BuildSpellIDEditor(container, moduleSettings, defaults, labelY)
         local ids = ParseSpellIDList(text)
         moduleSettings.spellIDs = ids
         status:SetText(string_format("Saved %d spell ID(s). Type /reload to apply them.", #ids))
-        C_Timer.After(3, function() status:SetText("") end)
+        -- mustRunWhileQuiet: this one takes text away rather than asking the client
+        -- anything, and the Interface Options panel is openable mid-fight. Gate it and the
+        -- "saved, now reload" notice sits under the Save button until the fight ends --
+        -- which is the same reasoning as the screen alert's fade-out, and the reason both
+        -- say it out loud at the call site instead of relying on the default.
+        Tattle.After(3, function() status:SetText("") end, { mustRunWhileQuiet = true })
         UpdateSaveState()
     end
 

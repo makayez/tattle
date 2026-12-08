@@ -15,8 +15,9 @@ local ipairs = ipairs
 local pairs = pairs
 local type = type
 local table_concat = table.concat
-local C_Spell = C_Spell
-local C_Timer = C_Timer
+-- No C_Timer here on purpose: the watch list's ticker is built by Tattle.NewTicker, which
+-- gates it while the addon is idle and reports it if it throws. A module owning its own
+-- C_Timer call is how the list ended up sweeping a raid through an entire Mythic+ key.
 local CreateFrame = CreateFrame
 local GetTime = GetTime
 local UIParent = UIParent
@@ -129,7 +130,14 @@ end
 
 local watchFrame
 local ticker
-local targetEntries = {}    -- { owner = "raid1", target = "raid1target" }, rebuilt on roster change
+-- No copy of the group's target tokens lives in this file. It used to keep one, rebuilt on
+-- GROUP_ROSTER_UPDATE - and a roster event that arrives while you are fighting is dropped by
+-- the core's idle gate, while the core's *own* cache is invalidated ahead of that gate. So
+-- the module's copy was a second, strictly less correct answer to the same question, and
+-- after a mid-fight index shift (somebody leaves the raid and everyone above them moves up)
+-- it still held your previous index as a member: `{ owner = "raid2", target = "raid2target" }`
+-- with raid2 now being you, which printed your own self-target as somebody targeting you -
+-- measured as `Targeting you: Me and Syrup`. The core owns the roster; ask it every sweep.
 local lastText
 local lastRefresh = 0
 local dragMode = false
@@ -149,7 +157,7 @@ end
 -- `SecretWhenUnitAuraRestricted` and none of the watched spells has a secrecy exemption, so
 -- inside restricted content a refusal is the ordinary answer - and a watch list that prints
 -- "nobody" there is telling the people watching for a griefer that nobody is protected.
-local function NameListPhrase(names, hidden)
+local function NameListPhrase(names, hidden, noneWord)
     if #names == 0 then
         -- Capitalised by hand because the branch returns before the capitalisation below,
         -- and "Neural Silencer: unknown" reads like a bug in the frame rather than a
@@ -157,7 +165,7 @@ local function NameListPhrase(names, hidden)
         if hidden and hidden > 0 then
             return string_format("Unknown (+%d hidden by the client)", hidden)
         end
-        return "nobody"
+        return noneWord or "nobody"
     end
     local text = Tattle.FormatList(names)
     if hidden and hidden > 0 then
@@ -169,6 +177,11 @@ end
 -- Carriers by name, and the count of members whose aura read this client refused. The
 -- sweep comes from the core rather than from IsSilencerWearer per member because the
 -- refusal has to be counted, and a per-member boolean cannot carry it.
+-- Shared and read-only inside this file: BuildText only iterates the lists it is handed, so
+-- an empty sweep does not need a fresh table twice a second. Nothing here may sort, insert
+-- into, or hand this to a caller that owns it.
+local NO_NAMES = {}
+
 local function WearerNames()
     local names = {}
     local carriers, hidden = Tattle.AuraCarrierSplit(Tattle.silencerNames, "HELPFUL", nil)
@@ -176,7 +189,7 @@ local function WearerNames()
     return names, #hidden
 end
 
-local function BuildText(names, hidden, watchers)
+local function BuildText(names, hidden, watchers, watchersUnknown)
     local settings = GetSettings()
     local display = settings and settings.display or DEFAULT_DISPLAY
     local lines = {}
@@ -184,7 +197,15 @@ local function BuildText(names, hidden, watchers)
         lines[#lines + 1] = string_format("Neural Silencer: %s", NameListPhrase(names, hidden))
     end
     if display.showWatchers then
-        lines[#lines + 1] = string_format("Targeting you: %s", NameListPhrase(watchers))
+        -- "none we can see", never "nobody". An empty watcher list has two causes this
+        -- addon cannot tell apart without a query per member, and the core's own rule for
+        -- this lookup says the second may not read as the first: nobody may be looking, or
+        -- this client may have been told no group targets at all (`/tattle probe` prints
+        -- whether yours does). "nobody" states a fact about the raid that the evidence does
+        -- not reach. A *refusal* to answer the watcher question is the one case that can be
+        -- counted for free, and it says so the same way the wearers line does.
+        lines[#lines + 1] = string_format("Targeting you: %s",
+            NameListPhrase(watchers, watchersUnknown, "none we can see"))
     end
     return table_concat(lines, "\n")
 end
@@ -270,8 +291,13 @@ function Silencer:ApplyVisibility()
     local settings = GetSettings()
     local display = settings and settings.display or DEFAULT_DISPLAY
 
-    if not display.showList or not Tattle.IsGrouped()
-        or not (TattleDB and TattleDB.enabled) then
+    -- ShouldStayQuiet covers the master switch too, and says more than the old test did:
+    -- it is true while the player is fighting, which is the case "showList and grouped"
+    -- used to miss, and which left the list painted over a Mythic+ key.
+    -- `settings.enabled == false`, not `not settings.enabled`: an older saved shape that
+    -- never wrote the field means "on", which is what the migration assumes.
+    if not display.showList or not Tattle.IsGrouped() or Tattle.ShouldStayQuiet()
+        or settings.enabled == false then
         watchFrame:Hide()
         return
     end
@@ -301,19 +327,45 @@ local function SetListText(text)
     return true
 end
 
+-- Whether the throttle would let a sweep through right now.
+--
+-- OnEvent asks this before anything that costs a client call. UNIT_AURA and UNIT_TARGET are
+-- the two loudest events this addon registers -- a raid-wide aura burst arrives as one event
+-- per member per change -- and the group test underneath costs up to three unit queries per
+-- event, all of which were being spent on events the throttle was about to throw away on a
+-- GetTime and a subtraction. Nothing about what gets drawn changes: the same events were
+-- already discarded, they were merely expensive to discard.
+local function WithinThrottle()
+    return (GetTime() - lastRefresh) >= REFRESH_THROTTLE
+end
+
 function Silencer:Refresh(force)
     local settings = GetSettings()
     if not settings then return end
     local display = settings.display
 
+    -- Tattle is idle while you fight, and "idle" includes the watch list: no sweep, no
+    -- redraw, and the frame put away rather than left showing names gathered before the
+    -- pull. The gated ticker cannot do this on its own -- the tick that would have hidden
+    -- the list is the tick the idle gate stops -- so it happens here, on the combat
+    -- transition and on the master switch, which are the two moments it is needed.
+    -- A module switched off at its own tab has to stop doing things. Its checkbox used to
+    -- be a bare write to `settings.enabled`, and nothing in this file ever read that field:
+    -- the core consults it for alerts and for events, but the ticker is the module's own,
+    -- so an off module kept reading the raid's auras twice a second and kept painting a
+    -- list while /tattle status reported it OFF. Off means off, on every path.
+    if Tattle.ShouldStayQuiet() or settings.enabled == false then
+        if watchFrame then watchFrame:Hide() end
+        return
+    end
+
     local now = GetTime()
     if not force and (now - lastRefresh) < REFRESH_THROTTLE then return end
     lastRefresh = now
 
-    -- The ticker runs whether or not the addon is switched on, so both the
-    -- group and the master switch are checked here: a frozen list of names from
-    -- before you left the group or typed /tattle off is worse than none.
-    if not Tattle.IsGrouped() or not (TattleDB and TattleDB.enabled) then
+    -- The group check still matters out of combat: a frozen list of names from before you
+    -- left the group is worse than none.
+    if not Tattle.IsGrouped() then
         if watchFrame then watchFrame:Hide() end
         return
     end
@@ -327,12 +379,25 @@ function Silencer:Refresh(force)
         return
     end
 
-    local names, hidden = WearerNames()
+    -- Ask about the wearers only when the list is going to draw them. This sweep is one
+    -- aura read per group member, and the wearers line is switched off independently of the
+    -- list - so the player who turned that line off was still paying for the whole raid's
+    -- reads twice a second to build a table BuildText then discarded. Same shape as the
+    -- throttle: the work was being done at full price on the way to being thrown away.
+    local names, hidden
+    if display.showWearers then
+        names, hidden = WearerNames()
+    else
+        names, hidden = NO_NAMES, 0
+    end
 
     if not EnsureFrame() then return end
 
-    local watchers = display.showWatchers and Tattle.WatcherNames(targetEntries) or {}
-    if SetListText(BuildText(names, hidden, watchers)) then
+    local watchers, watchersUnknown = NO_NAMES, 0
+    if display.showWatchers then
+        watchers, watchersUnknown = Tattle.WatcherNames(nil)
+    end
+    if SetListText(BuildText(names, hidden, watchers, watchersUnknown)) then
         AnchorFrame(watchFrame, display)
     end
     Silencer:ApplyVisibility()
@@ -382,6 +447,15 @@ function Silencer:EnableDragMode()
     frame:Show()
 end
 
+-- Whether the watch list is currently being positioned. The config panel asks this on the
+-- way out: closing the window by its X used to leave drag mode switched on, and both the
+-- draw path and the visibility path return early while it is on, so the sample text
+-- ("Neural Silencer: Donut, Pancakes") stayed painted over the UI permanently - the list
+-- cannot repaint itself while it thinks a player is holding it.
+function Silencer:IsDragging()
+    return dragMode == true
+end
+
 function Silencer:DisableDragMode()
     dragMode = false
     if not watchFrame then return end
@@ -400,9 +474,15 @@ end
 -- Refresh plumbing
 -- ============================================================================
 
+-- Built through the core rather than C_Timer directly: the core wraps the callback in the
+-- idle gate (so a fight stops the sweep instead of paying for it twice a second) and in a
+-- pcall that reports, so a callback that throws becomes a counted line in /tattle status
+-- instead of an error bag every half second -- which is what an unwrapped ticker turns any
+-- single bug into. The module keeps the handle because ticking is optional here: unticking
+-- the option has to cancel it.
 local function EnsureTicker()
     if ticker then return end
-    ticker = C_Timer.NewTicker(REFRESH_SECONDS, function() Silencer:Refresh(false) end)
+    ticker = Tattle.NewTicker(REFRESH_SECONDS, function() Silencer:Refresh(false) end)
 end
 
 local function KillTicker()
@@ -415,7 +495,15 @@ end
 -- reacts without a /reload.
 function Silencer:OptionsChanged()
     local settings = GetSettings()
-    if settings and settings.display.showList then EnsureTicker() else KillTicker() end
+    -- The ticker exists to repaint the list, so it exists only while there is a module to
+    -- own the list. The check inside Refresh is the same rule and catches a module that was
+    -- switched off by some other route; this half is the one that stops asking the client
+    -- at all rather than asking and discarding the answer.
+    if settings and settings.display.showList and settings.enabled ~= false then
+        EnsureTicker()
+    else
+        KillTicker()
+    end
     Silencer:ApplySettings()
     Silencer:Refresh(true)
 end
@@ -425,11 +513,21 @@ end
 -- ============================================================================
 
 local function OnEvent(event, unitToken)
+    -- The moments the addon's idle state moves, dispatched ahead of the core's gates for
+    -- exactly this reason: a module whose frame has to disappear when a fight starts
+    -- cannot learn that from an event the gate swallows.
+    if event == "PLAYER_REGEN_DISABLED" or event == "PLAYER_REGEN_ENABLED"
+        or event == "PLAYER_ENTERING_WORLD" or event == "TATTLE_IDLE_CHANGED" then
+        Silencer:Refresh(true)
+        return
+    end
+
     if event == "GROUP_ROSTER_UPDATE" then
-        -- Member list changed: rebuild the target token cache and redraw. A
-        -- roster change is silent by design -- whoever joined already wearing one
-        -- is background, not an event (see the note at the top of this file).
-        targetEntries = Tattle.GroupTargetEntries()
+        -- Member list changed: redraw. Nothing to rebuild here any more - the roster and the
+        -- target tokens come from the core, whose caches this event already invalidated
+        -- ahead of the idle gate. A roster change is silent by design -- whoever joined
+        -- already wearing one is background, not an event (see the note at the top of this
+        -- file).
         Silencer:Refresh(true)
         return
     end
@@ -442,8 +540,6 @@ local function OnEvent(event, unitToken)
     -- in as a secret value the addon is not allowed to compare. IsGroupMemberToken
     -- already answers "is this you" through UnitIsUnit, which accepts a secret
     -- operand.
-    if not Tattle.IsGroupMemberToken(unitToken) then return end
-
     local settings = GetSettings()
     if not settings then return end
     local display = settings.display
@@ -452,6 +548,13 @@ local function OnEvent(event, unitToken)
     -- exists only to paint the list: no list, nothing to do here.
     if not display.showList then return end
     if event == "UNIT_TARGET" and not display.showWatchers then return end
+
+    -- Before the unit queries, for the reason on the helper: a raid-wide aura burst is
+    -- dozens of events, and everything after this line either costs client calls or is
+    -- what the throttle exists to make rare.
+    if not WithinThrottle() then return end
+
+    if not Tattle.IsGroupMemberToken(unitToken) then return end
 
     Silencer:Refresh(false)
 end
@@ -575,7 +678,7 @@ local function Initialize()
 
     targetEntries = Tattle.GroupTargetEntries()
 
-    if settings and settings.display.showList then
+    if settings and settings.display.showList and settings.enabled ~= false then
         Silencer:ApplySettings()
         EnsureTicker()
         Silencer:Refresh(true)
@@ -590,6 +693,12 @@ Tattle:RegisterModule(MODULE_ID, {
     onEvent     = OnEvent,
     spellIDs    = SILENCER_SPELL_IDS,
     extraContent = Silencer.BuildOptions,
+    -- Called by the config panel when this module's own enable checkbox moves. The list on
+    -- screen is repainted by this module's ticker rather than by the event dispatcher, so a
+    -- bare write to `enabled` could not stop it: the watch list stayed drawn and kept
+    -- sweeping the raid's auras for a module that /tattle status was reporting as OFF. A
+    -- module with nothing on screen needs no hook and is unaffected.
+    settingsChanged = function() Silencer:OptionsChanged() end,
     -- Nothing here is a cast, so a "whole group / only me" filter would be a
     -- control this module does not honour.
     noScope = true,
@@ -597,5 +706,14 @@ Tattle:RegisterModule(MODULE_ID, {
         "UNIT_AURA",
         "UNIT_TARGET",
         "GROUP_ROSTER_UPDATE",
+    },
+    -- Woken for these even while the rest of the addon is gated off, so the list can be
+    -- put away when a fight starts and repainted when it ends. TATTLE_IDLE_CHANGED is the
+    -- core's own event, fired when /tattle on|off or the master checkbox moves.
+    quietEvents = {
+        "PLAYER_REGEN_DISABLED",
+        "PLAYER_REGEN_ENABLED",
+        "PLAYER_ENTERING_WORLD",
+        "TATTLE_IDLE_CHANGED",
     },
 })

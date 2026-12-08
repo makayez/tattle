@@ -30,7 +30,6 @@ local print = print
 local CreateFrame = CreateFrame
 local GetTime = GetTime
 local UnitName = UnitName
-local UnitExists = UnitExists
 local UnitIsUnit = UnitIsUnit
 local C_Spell = C_Spell
 local ipairs = ipairs
@@ -479,10 +478,26 @@ function Tattle.ToggleProbe()
     -- Position samples taken at a watched cast's CHANNEL_START, compared at its
     -- CHANNEL_STOP, keyed by the caster's plain group token. An event's own caster
     -- argument may be a secret value and a secret cannot be a table key, which is
-    -- what GroupSlotOf is for. Every path that reads an entry also drops it, so an
-    -- interrupted or unwatched cast cannot leave a record behind.
+    -- what GroupSlotOf is for.
+    --
+    -- A snapshot belongs to the channel that took it, and the probe cannot say which cast
+    -- it is looking at - only who cast - so every sample is stamped and a comparison refuses
+    -- one that is older than any channel this addon watches could run. That is the guard
+    -- against the one leak the cleanup could not close: CHANNEL_STOP was the only path that
+    -- dropped an entry, so a channel that ended without a readable stop left its start
+    -- snapshot under the caster's slot, and the next STOP the probe saw for that caster -
+    -- one whose own start the probe had missed - compared two moments taken from two
+    -- different casts and printed "traded places" naming a member. Out of a beta that is
+    -- worse than a missing line: it sends the reading after a swap nobody performed.
+    --
+    -- 10 seconds is six times the Swapblaster's 1.5 s channel and the same order as the
+    -- module's own 8 s cast-record window. An interrupted channel is still compared, because
+    -- the client sends INTERRUPTED and CHANNEL_STOP together for a backfire and they land in
+    -- the same second.
+    local PROBE_SAMPLE_TTL = 10
     local positionSamples = {}
     local positionMid = {}
+    local positionSampledAt = {}
 
     local function ReportPositionEvidence(event, caster, casterSlot)
         if not casterSlot then
@@ -495,9 +510,11 @@ function Tattle.ToggleProbe()
             if not snapshot then
                 print(string_format("%s   position: no start sample - %s", PREFIX, why))
                 positionSamples[casterSlot] = nil
+                positionSampledAt[casterSlot] = nil
                 return
             end
             positionSamples[casterSlot] = snapshot
+            positionSampledAt[casterSlot] = GetTime()
             print(string_format("%s   position: start sample taken for %d member(s)%s", PREFIX,
                 CountEntries(snapshot), why and (" - " .. why) or ""))
 
@@ -553,10 +570,17 @@ function Tattle.ToggleProbe()
 
         local before = positionSamples[casterSlot]
         local mid = positionMid[casterSlot]
+        local sampledAt = positionSampledAt[casterSlot]
         positionSamples[casterSlot] = nil
         positionMid[casterSlot] = nil
+        positionSampledAt[casterSlot] = nil
+        if before and sampledAt and (GetTime() - sampledAt) > PROBE_SAMPLE_TTL then
+            -- Not this channel's sample - this caster was still channeling something else
+            -- when it was taken, and the channel being stopped here never had one.
+            before, mid = nil, nil
+        end
         if not before then
-            print(string_format("%s   position: no start sample for this caster (the channel began before the probe was armed)", PREFIX))
+            print(string_format("%s   position: no start sample for this caster (the channel began before the probe was armed, or the only sample on file is older than this channel could run)", PREFIX))
             return
         end
 

@@ -22,11 +22,14 @@ local function HandleSlashCommand(msg)
         print("Tattle version " .. Tattle.VERSION)
 
     elseif msg == "on" then
-        TattleDB.enabled = true
+        Tattle.SetEnabled(true)
         print("Tattle enabled.")
 
     elseif msg == "off" then
-        TattleDB.enabled = false
+        -- SetEnabled, not a bare write to the saved variable: whatever the addon had put
+        -- on screen has to go away when the switch moves, and the watch list's own refresh
+        -- is gated by that same switch, so it cannot hide itself after the fact.
+        Tattle.SetEnabled(false)
         -- The probe rides its own frame and is not part of the module pipeline, so
         -- turning the addon off would otherwise leave it printing a chat line for
         -- every cast of a watched spell until somebody remembered to arm it off. The
