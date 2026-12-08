@@ -248,8 +248,8 @@ ConfigSpellIDs.lua      the per-module spell ID editor
 Modules/Swapblaster.lua Swapblaster detection
 Modules/CastSpells.lua  Life Grip and Rescue, from one factory
 Modules/Silencer.lua    Neural Silencer: the shared protection lookup + watch list
-Tests/wow_stub.lua      a stub WoW client and ~190 checks; loads the addon in TOC order
-Tools/                  make_icon.py, the procedural Tattle Turtle
+Tests/wow_stub.lua      a stub WoW client and 359 checks; loads the addon in TOC order
+Tools/                  check_lua51.sh (both Lua floors), make_icon.py (the turtle icon)
 ```
 
 Every file opens with `local _, Tattle = ...` and receives the same table the core
