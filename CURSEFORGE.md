@@ -17,7 +17,7 @@ For the file itself (packager does all of this automatically once CF_API_TOKEN i
 repository secret, otherwise upload .release/Tattle-<version>.zip by hand):
 
   * game version / parent compatibility -> Retail
-  * release type -> Alpha, because the version says alpha
+  * release type -> Beta, because the version says beta
   * changelog -> the 0.2.0 section of CHANGELOG.md
 -->
 
