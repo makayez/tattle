@@ -1,5 +1,37 @@
 # Recent Updates
 
+### The key is not Tattle's turn either: off in Mythic+ and PvP
+**Before**: Tattle was silent in a Mythic+ or PvP instance while you fought - the combat gate -
+and announced between pulls, under the client's secrecy rules. That was a design with a reason:
+restricted content is where the griefing happens. The reason stopped holding. A key is a
+coordinated push where the out-of-combat grabs Tattle announces are not the failure mode, and
+restricted content is exactly where the client hands back the fewest answers - so the addon was
+most talkative precisely where it could say the least true things.
+
+**Now**: a Mythic+ key, a battleground, or an arena is where Tattle is off. The addon asks the
+client's own detectors - the active keystone, `IsInBattleground`, `IsInInstance`'s instance
+type - on every world transition, and any yes switches it off until the next one. The watch
+list goes away on the way in and comes back on the way out, the same path combat already used.
+And the rule the addon is built on still holds at the edge: a build whose detectors cannot be
+confirmed runs on the old behavior rather than quietly going silent. Detection that cannot
+answer is not evidence of restricted content, and "off in keys" must not become "off
+everywhere".
+
+**Also fixed**: a Rescue you were grabbed by no longer reports that you cast it. Rescue is two
+spells - the Evoker's cast, and a passenger-side helper that fires on the grabbed player's
+client naming the grabbed player as its caster - and both are named "Rescue", so the name-based
+filter could not tell them apart. The addon on the grabbed player's machine announced that the
+grabbed player had cast the grab on their rescuer: with chat alerts on, the whole group was told
+that the person who was picked up had picked themselves up. The passenger-side half is now
+identified by its ID and dropped; the Evoker's own event fires for the same flight and carries
+the real story.
+
+**What you'll see**: `/tattle status` grows an "In Mythic+/PvP" line - YES (and which kind),
+NO, or UNKNOWN, which is what a client that answers none of the detectors gets, printed as
+UNKNOWN rather than folded into NO. `/tattle probe` grows a content-gate line printing what
+each detector answered: a run where every entry is absent or refused is the fallback the addon
+runs on, and it is worth running once in a real key and a real BG to confirm the detector list.
+
 ### The fight is not Tattle's turn: what "silent in combat" cost
 **Before**: Tattle said nothing while you fought, and the docs said it stayed quiet. Both were
 true and both were beside the point. The watch list refreshed from a timer of its own, and a

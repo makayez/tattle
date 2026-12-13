@@ -2,6 +2,57 @@
 
 All notable changes to Tattle will be documented in this file.
 
+## [0.2.0-beta.5] - 2026-12-13
+
+### Fixed
+
+- **A Rescue you were grabbed by reported that you cast it.** Rescue is two spells: the Evoker
+  casts 370666, and the grabbed player's client fires the passenger-side helper 370667 - as a
+  cast event naming the passenger as its caster. The Rescue Detector matched its spells by
+  name, and both halves are named "Rescue", so the name filter could not tell them apart: the
+  addon on the grabbed player's machine announced that the grabbed player had cast the grab on
+  their rescuer - "you used Rescue on Pancakes", when Pancakes was the one who flew. With chat
+  alerts on, that false accusation went to the whole group; the addon itself became the accuser
+  of the wrong person, in the content it exists to police. The Evoker's own event fires for the
+  same flight on the same client and carries the real story, so the passenger-side half is now
+  identified by its ID and dropped before it can arm anything or speak. In restricted content a
+  spell ID arrives as a secret value, so the identification goes through the core's safe
+  matcher, whose type gate now takes numbers as well as strings; a client refusal is not
+  evidence of either half, and the event continues through the normal path rather than being
+  dropped on a question the client would not answer.
+
+### Changed
+
+- **Mythic+ keys and PvP matches switch the addon off.** The combat gate had already silenced
+  the addon while a key's bosses were being fought, and the docs called the between-pulls
+  alerts a deliberate design ("restricted content is where the griefing happens"). That is
+  reversed: a Mythic+ key or a PvP match is where Tattle is off. Detection asks the client's
+  own candidates at call time - `C_ChallengeMode.GetActiveKeystoneInfo`, `IsInBattleground`,
+  and `IsInInstance`'s instance type - each under `pcall`, each answering yes / no / "would not
+  say", cached like the combat flag and re-read on every world transition. Any yes is quiet;
+  every answered no runs; and nothing answering at all runs on the fallback the addon has
+  always run on, because "off in keys" must not become "off wherever detection fails": a build
+  whose detectors cannot be confirmed is a build that would silently stop announcing for
+  everyone whose client refuses them. The watch list goes away on the way into a key and comes
+  back on the way out, the same transition path combat uses. `/tattle status` prints the
+  verdict - `UNKNOWN` included rather than folded into NO - and `/tattle probe` grows a line
+  printing what each detector answered. One gap is documented rather than guessed at: a
+  keystone started after the group has entered the instance does not re-fire
+  `PLAYER_ENTERING_WORLD`, so that key runs until the next transition.
+
+### Harness
+
+- 359 checks became 379. The five new Rescue checks pin the drop at both ends: the full flight
+  alerts once, correctly attributed; the passenger-side half alone alerts nothing, even when the
+  Evoker was fighting (it must not smuggle a combat-gated alert back in through the grabbed
+  player); and the same drop holds under restricted content with every argument secret. The
+  fifteen content-gate checks pin the verdict table in both directions - silence in a simulated
+  key, battleground, and arena, an ordinary dungeon still watched, and the no-detector and
+  refusing-detector fallbacks still announcing - plus the watch list's way in and out. The
+  content checks also caught a harness bug of their own: a scenario that rewound the client
+  clock to fake a stale record broke the forward-only rule the rest of the file relies on, and
+  now ages forward instead.
+
 ## [0.2.0-beta.4] - 2026-12-07
 
 ### Fixed
