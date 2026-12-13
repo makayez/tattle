@@ -511,6 +511,43 @@ local combatUnits = {}
 UnitAffectingCombat = function(unit) return combatUnits[unit] == true end
 local function setCombatUnits(...) combatUnits = {} for _, u in ipairs({...}) do combatUnits[u] = true end end
 
+-- Which content the client says it is running. The core's content gate caches
+-- what these answer and re-reads them on PLAYER_ENTERING_WORLD, so a check moves
+-- them the way a client would - by firing the transition - rather than only
+-- setting the table. Globals, not locals: the harness is at the 200-local ceiling
+-- (see the note at the top of this file), and these have to exist before the
+-- leaked-globals snapshot further down, which is what keeps that check quiet.
+-- Default: an ordinary afternoon - no keystone, no battleground, not in an
+-- instance.
+contentState = { keystone = false, battleground = false, instanceType = nil, refuse = false }
+-- Saved copies, so the "this build has no detector" checks can take the APIs away
+-- and put them back.
+contentApis = {}
+
+C_ChallengeMode = {
+    GetActiveKeystoneInfo = function()
+        if contentState.refuse then
+            error("attempt to access a secret value while execution tainted by 'Tattle'", 0)
+        end
+        if not contentState.keystone then return nil end
+        return { mythicPlusLevel = 5 }
+    end,
+}
+IsInBattleground = function()
+    if contentState.refuse then
+        error("attempt to access a secret value while execution tainted by 'Tattle'", 0)
+    end
+    if contentState.battleground then return true end
+    return nil
+end
+IsInInstance = function()
+    if contentState.refuse then
+        error("attempt to access a secret value while execution tainted by 'Tattle'", 0)
+    end
+    if contentState.instanceType then return true, contentState.instanceType end
+    return false
+end
+
 -- Recorded, because "one cast makes one noise" is a claim about how many times
 -- PlaySound runs, and a stub that plays and forgets cannot answer it.
 local soundPlays = {}
@@ -4159,6 +4196,156 @@ do
     end)()
 end
 
+
+-- ============================================================================
+-- Off in Mythic+ and PvP
+-- ============================================================================
+--
+-- The content gate's checks, in the shape the combat gate's checks set: the
+-- cached state is moved the way a client moves it - by firing the transition - so
+-- a check that only set contentState would prove nothing, because the cache would
+-- still say "not restricted" and the addon would keep alerting for the wrong
+-- reason. The fallback is checked as hard as the gate: "off in keys" that turned
+-- into "off wherever detection fails" is the failure this design refuses, so a
+-- build with no detector, and a client that refuses one, both have to keep running
+-- on the behavior the addon has always had.
+do
+    (function()
+        muteAllModules()
+        alertMode("swapblaster", "YELL")
+        alertMode("lifegrip", "PARTY")
+        resetWorld()
+        fiveDeepRaid(5)
+        -- Advanced, not set: the file's scenarios run on one forward-only clock
+        -- (the guard at the end of the file refuses a rewind), so this section
+        -- takes its time the way every section before it does.
+        advanceClock(60)
+
+        -- A Mythic+ key: the keystone is active, and the transition is what the
+        -- cache reads.
+        contentState.keystone = true
+        dispatch("PLAYER_ENTERING_WORLD")
+        table.wipe(sentMessages)
+        local lookupsInKey = spellNameLookups
+        dispatch("UNIT_SPELLCAST_CHANNEL_START", "raid4", "guid-key-swap", 161399)
+        dispatch("UNIT_SPELLCAST_SUCCEEDED", "raid2", "guid-key-grip", 73325)
+        runTimers()
+        check("nothing is announced in a Mythic+ key, whichever module would have spoken",
+            #sentMessages == 0, messageLog())
+        check("and the key is not spent resolving spell names to decide that",
+            spellNameLookups == lookupsInKey,
+            "spell names resolved: " .. (spellNameLookups - lookupsInKey))
+        check("the core knows it is holding quiet, which is what /tattle status reads",
+            Tattle.IAmInRestrictedContent() == true,
+            "IAmInRestrictedContent answered " .. tostring(Tattle.IAmInRestrictedContent()))
+
+        callSlash("status")
+        check("so /tattle status says the addon is off in Mythic+",
+            lastPrintContaining("off in Mythic+") ~= nil,
+            "no content-gate line in /tattle status")
+
+        -- The gate opens again on leaving: a rule that only ever closes is
+        -- indistinguishable from a dead addon.
+        contentState.keystone = false
+        dispatch("PLAYER_ENTERING_WORLD")
+        table.wipe(sentMessages)
+        advanceClock(60)
+        dispatch("UNIT_SPELLCAST_CHANNEL_START", "raid4", "guid-after-key", 161399)
+        runTimers()
+        check("the same cast is announced once the key is left", #sentMessages == 1, messageLog())
+
+        -- PvP, both roads to it: the battleground API, and the instance type.
+        contentState.battleground = true
+        dispatch("PLAYER_ENTERING_WORLD")
+        table.wipe(sentMessages)
+        dispatch("UNIT_SPELLCAST_SUCCEEDED", "raid2", "guid-bg-grip", 73325)
+        runTimers()
+        check("nothing is announced in a battleground", #sentMessages == 0, messageLog())
+        callSlash("status")
+        check("and /tattle status says the addon is off in PvP",
+            lastPrintContaining("off in PvP") ~= nil,
+            "no PvP line in /tattle status")
+
+        contentState.battleground = false
+        contentState.instanceType = "arena"
+        dispatch("PLAYER_ENTERING_WORLD")
+        table.wipe(sentMessages)
+        dispatch("UNIT_SPELLCAST_SUCCEEDED", "raid2", "guid-arena-grip", 73325)
+        runTimers()
+        check("and nothing is announced in an arena", #sentMessages == 0, messageLog())
+
+        -- The control that keeps this from being "off in every instance": an
+        -- ordinary dungeon run is not restricted content, and the addon keeps
+        -- watching it.
+        contentState.instanceType = "party"
+        dispatch("PLAYER_ENTERING_WORLD")
+        table.wipe(sentMessages)
+        advanceClock(60)
+        dispatch("UNIT_SPELLCAST_SUCCEEDED", "raid2", "guid-dungeon-grip", 73325)
+        runTimers()
+        check("an ordinary dungeon is not a key: the addon still watches it",
+            #sentMessages == 1, messageLog())
+
+        -- The fallback, checked as hard as the gate. No detector on this build:
+        -- every candidate absent, the verdict "unknown", and the addon running on
+        -- the behavior it has always had rather than going quietly broken.
+        contentState.instanceType = nil
+        contentApis.challengeMode, contentApis.battleground, contentApis.instance =
+            C_ChallengeMode, IsInBattleground, IsInInstance
+        C_ChallengeMode, IsInBattleground, IsInInstance = nil, nil, nil
+        dispatch("PLAYER_ENTERING_WORLD")
+        table.wipe(sentMessages)
+        advanceClock(60)
+        local errorsNoDetector = dispatch("UNIT_SPELLCAST_SUCCEEDED", "raid2", "guid-no-detector", 73325)
+        runTimers()
+        check("a build with no detector at all runs on the fallback instead of going quiet",
+            #errorsNoDetector == 0 and #sentMessages == 1, messageLog())
+        callSlash("status")
+        check("and /tattle status says UNKNOWN rather than claiming a context it could not read",
+            lastPrintContaining("UNKNOWN") ~= nil,
+            "no unknown line in /tattle status")
+
+        -- A detector that refuses: the same fallback, and no error bag.
+        C_ChallengeMode, IsInBattleground, IsInInstance =
+            contentApis.challengeMode, contentApis.battleground, contentApis.instance
+        contentState.refuse = true
+        dispatch("PLAYER_ENTERING_WORLD")
+        table.wipe(sentMessages)
+        advanceClock(60)
+        local errorsRefusing = dispatch("UNIT_SPELLCAST_SUCCEEDED", "raid2", "guid-refusing", 73325)
+        runTimers()
+        check("a client that refuses every detector is not an error bag, and still runs on the fallback",
+            #errorsRefusing == 0 and #sentMessages == 1, messageLog())
+        contentState.refuse = false
+
+        -- The watch list goes away on the way into a key and comes back on the way
+        -- out, the same transition path combat uses: PLAYER_ENTERING_WORLD is one
+        -- of the module's quiet events, and the core refreshes the gate before the
+        -- quiet dispatch, so the repaint reads the new answer.
+        resetWorld()
+        fiveDeepRaid(5)
+        clearAuras()
+        silenceWho("Donut")
+        silSettings.display.showList = true
+        attempt(Tattle.Silencer.OptionsChanged, Tattle.Silencer)
+        advanceClock(60)
+        fireTickers()
+        check("the watch list is drawn before the key", watch ~= nil and watch:IsShown(),
+            watch and watch.text:GetText())
+        contentState.keystone = true
+        dispatch("PLAYER_ENTERING_WORLD")
+        check("the watch list is put away on the way into a Mythic+ key",
+            watch ~= nil and not watch:IsShown(), watch and watch.text:GetText())
+        contentState.keystone = false
+        dispatch("PLAYER_ENTERING_WORLD")
+        check("and it is back on the way out, without waiting for a tick",
+            watch ~= nil and watch:IsShown(), watch and watch.text:GetText())
+
+        silSettings.display.showList = false
+        attempt(Tattle.Silencer.OptionsChanged, Tattle.Silencer)
+        resetWorld()
+    end)()
+end
 
 -- Config panel: one window, one tab per About/General/Screen Alerts + module.
 local okPanel, errPanel = callSlash("")

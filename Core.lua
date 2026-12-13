@@ -1544,6 +1544,125 @@ end
 Tattle.IAmInCombat = IAmInCombat
 
 -- ============================================================================
+-- Content the addon switches itself off for: Mythic+ and PvP
+-- ============================================================================
+--
+-- The combat gate above asks "is this player fighting"; this one asks "is this
+-- the content the addon is off for". A Mythic+ key or a PvP match is where the
+-- addon is silent by design: the out-of-combat griefing it exists to announce is
+-- not what happens there, every read the client answers with a secrecy rule is a
+-- question it may refuse, and a player running a key should not have to argue
+-- with a ticker. What the addon does *not* do is guess: every candidate below is
+-- looked up when the question is asked (a load-time capture of C_ChallengeMode
+-- is an absence no test can reach, for the reason the rest of this file gives),
+-- run under pcall, and answered with one of three things -- yes, no, or "would
+-- not say".
+--
+-- The verdict, and the reason the last row exists:
+--
+--   any candidate says yes               -> "mythic+" or "pvp": quiet
+--   every candidate answered, none said yes -> "not-restricted": run
+--   nothing answered                     -> "unknown": run, on the fallback this
+--                                           addon has always run on
+--
+-- "Off in Mythic+ and PvP" must not become "off wherever detection fails": a
+-- build that carries none of these APIs, or a client that refuses one, falls
+-- back to running exactly as it always has -- combat-gated, secret-safe -- rather
+-- than silently becoming an addon that does nothing. What detection could not
+-- answer is said out loud by /tattle status, and the probe prints what each
+-- candidate answered in the current context, which is how this list is checked
+-- against a live key and a live BG instead of against this comment.
+--
+-- The answer is cached and re-read on PLAYER_ENTERING_WORLD, for the same reason
+-- the combat flag is: the dispatcher asks on every cast event the raid produces,
+-- and instance membership changes when the world changes. One gap comes with it:
+-- a keystone started after the group has already entered the instance does not
+-- re-fire PLAYER_ENTERING_WORLD, so a key begun that way is run until the next
+-- transition. If this build has a better trigger for it, the probe is where it
+-- gets measured before being trusted.
+
+-- A namespaced function, looked up now: _G.C_ChallengeMode is read at the moment
+-- it is needed, the way AuraReaderApi reads C_UnitAuras, so a check can take the
+-- namespace away mid-session and watch the answers change.
+local function NamespacedApi(tableName, fnName)
+    local namespace = _G[tableName]
+    local fn = namespace and namespace[fnName]
+    if type(fn) ~= "function" then return nil end
+    return fn
+end
+
+-- "Is a challenge-mode run active?" GetActiveKeystoneInfo answers with a
+-- keystoneInfo table while a key is running and with nothing when it is not;
+-- AskYesNo reads that shape correctly (anything not nil/false is a yes) and keeps
+-- a refusal as the third answer.
+local function ChallengeModeAnswer()
+    return AskYesNo(NamespacedApi("C_ChallengeMode", "GetActiveKeystoneInfo"))
+end
+
+local function BattlegroundAnswer()
+    return AskYesNo(ApiNamed("IsInBattleground"))
+end
+
+-- The instance type, for the builds that carry IsInInstance: the second return is
+-- a client string, and a client string is proved printable before it is compared.
+-- Not in an instance at all is a plain "no" -- certainly not a PvP instance --
+-- while a type this addon cannot read is the third answer, not a miss.
+local function InstanceTypeAnswer()
+    local api = ApiNamed("IsInInstance")
+    if not api then return nil end
+    local ok, inInstance, instanceType = pcall(api)
+    if not ok then return nil end
+    local compared, isNothing = pcall(AnswerIsNo, inInstance)
+    if not compared then return nil end
+    if isNothing then return false end
+    if type(instanceType) ~= "string" then return nil end
+    local plain = PlainText(instanceType)
+    if not plain then return nil end
+    if plain == "pvp" or plain == "arena" then return true end
+    return false
+end
+
+-- The three candidate answers, kept apart: true / false / nil ("would not say").
+-- The probe does not print these: a diagnostic line that cannot tell a refusal
+-- from an absent API is not one, and the probe's AskAnswer renders four states
+-- (answered, refused, nothing to say, absent) where the gate's three collapse the
+-- middle two. So the probe asks the candidates itself, and this stays internal.
+local function RestrictedContentAnswers()
+    return ChallengeModeAnswer(), BattlegroundAnswer(), InstanceTypeAnswer()
+end
+
+local function AskRestrictedContent()
+    local challengeMode, battleground, pvpInstance = RestrictedContentAnswers()
+    if challengeMode == true then return "mythic+" end
+    if battleground == true or pvpInstance == true then return "pvp" end
+    if challengeMode == nil or battleground == nil or pvpInstance == nil then
+        return "unknown"
+    end
+    return "not-restricted"
+end
+
+-- nil until first read: never guess in either direction, same as the combat flag.
+local restrictedContext = nil
+
+local function RefreshRestrictedContext()
+    restrictedContext = AskRestrictedContent()
+end
+
+local function IAmInRestrictedContent()
+    if restrictedContext == nil then RefreshRestrictedContext() end
+    return restrictedContext == "mythic+" or restrictedContext == "pvp"
+end
+Tattle.IAmInRestrictedContent = IAmInRestrictedContent
+
+-- The cached verdict as a word, for /tattle status: "mythic+", "pvp",
+-- "not-restricted", or "unknown".
+local function RestrictedContextLabel()
+    if restrictedContext == nil then RefreshRestrictedContext() end
+    return restrictedContext
+end
+Tattle.RestrictedContextLabel = RestrictedContextLabel
+
+-- ============================================================================
 -- The idle gate, and the timers that have to obey it
 -- ============================================================================
 --
@@ -1558,12 +1677,15 @@ Tattle.IAmInCombat = IAmInCombat
 -- because no module ever failed. The rule belongs here, where a timer, an event, and a
 -- hand-driven call from the config panel all answer the same question.
 
--- True when Tattle does nothing at all: switched off, or you are fighting. During
--- combat the addon is not "degraded", it is not usable information: whatever it could
--- show was gathered before the pull, and whatever it could ask will be refused.
+-- True when Tattle does nothing at all: switched off, you are fighting, or you
+-- are in content the addon is off for. During combat the addon is not "degraded",
+-- it is not usable information: whatever it could show was gathered before the
+-- pull, and whatever it could ask will be refused. A Mythic+ key or a PvP match
+-- is the same shape of answer reached a different way -- see the section above.
 local function ShouldStayQuiet()
     if not (TattleDB and TattleDB.enabled) then return true end
-    return IAmInCombat()
+    if IAmInCombat() then return true end
+    return IAmInRestrictedContent()
 end
 Tattle.ShouldStayQuiet = ShouldStayQuiet
 
@@ -2035,6 +2157,15 @@ Tattle.eventFrame:SetScript("OnEvent", function(_, event, ...)
         RefreshOwnCombatState()
     end
 
+    if event == "PLAYER_ENTERING_WORLD" then
+        -- The content gate's re-read, same reason: instance membership changes
+        -- when the world changes. This runs ahead of the quiet dispatch below,
+        -- so a module repainting itself on the transition reads the new answer --
+        -- which is how the watch list gets put away on the way into a key, the
+        -- same way combat puts it away.
+        RefreshRestrictedContext()
+    end
+
     if event == "ADDON_LOADED" then
         local loadedName = ...
         if loadedName ~= ADDON_NAME then return end
@@ -2066,6 +2197,9 @@ Tattle.eventFrame:SetScript("OnEvent", function(_, event, ...)
         -- a UI loaded (or reloaded) mid-fight would otherwise believe itself idle
         -- until the fight ended and began again.
         RefreshOwnCombatState()
+        -- Same for the content gate: a /reload inside a key has to believe itself
+        -- in the key from the first event onward, not from the next transition.
+        RefreshRestrictedContext()
 
         RebuildModuleListeners()
 

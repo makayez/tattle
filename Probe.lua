@@ -423,6 +423,34 @@ local function ReportCapabilities()
         AskNamespace("SecretUtil", "GetSpellAuraSecrecy", PROBE_SILENCER_SPELL_ID),
         PROBE_SAMPLED_SPELL_IDS[1],
         AskNamespace("SecretUtil", "GetSpellCastSecrecy", PROBE_SAMPLED_SPELL_IDS[1])))
+
+    -- The content gate's detectors, asked raw: which spellings this build carries,
+    -- and what each answered right now. The gate's own list lives in Core.lua; this
+    -- line is how it gets checked against a live key or BG -- a run where every
+    -- entry is absent or refused is the fallback the gate runs on, and /tattle
+    -- status prints the verdict those answers produced. The instance type is read
+    -- out separately because the interesting half of IsInInstance's answer is its
+    -- second return: "yes" alone does not say whether this is a key, a raid, or a
+    -- battleground.
+    local instanceTypeText = "absent"
+    local isInInstance = GlobalFunction("IsInInstance")
+    if isInInstance then
+        local ok, inInstance, itype = pcall(isInInstance)
+        if not ok then
+            instanceTypeText = "refused"
+        elseif not inInstance then
+            instanceTypeText = "not in an instance"
+        else
+            local plain = Tattle.PlainText(itype)
+            instanceTypeText = plain and ("type: " .. plain) or "in an instance, type not printable"
+        end
+    end
+    print(string_format("%s content gate: keystone=%s | battleground=%s | instance=%s | verdict=%s",
+        PREFIX,
+        AskNamespace("C_ChallengeMode", "GetActiveKeystoneInfo"),
+        AskAnswer(GlobalFunction("IsInBattleground")),
+        instanceTypeText,
+        tostring(Tattle.RestrictedContextLabel())))
 end
 
 function Tattle.DisarmProbe(silent)

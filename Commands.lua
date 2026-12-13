@@ -58,6 +58,21 @@ local function HandleSlashCommand(msg)
         -- idle by design, so "no Swapblaster alerts in a raid" is answered here
         -- instead of in a module's logic.
         print("  In combat:", Tattle.IAmInCombat() and "YES - Tattle is silent while you fight" or "NO")
+        -- The content gate beside the combat one: "why is Tattle silent in my key"
+        -- is answered here, not by guessing which module stopped speaking. UNKNOWN
+        -- is the detector's own fallback row -- no candidate answered -- and it is
+        -- printed rather than folded into NO, because an addon running somewhere it
+        -- was meant to be off is exactly what this line exists to show.
+        local content = Tattle.RestrictedContextLabel()
+        if content == "mythic+" then
+            print("  In Mythic+/PvP: YES - Tattle is off in Mythic+ keys")
+        elseif content == "pvp" then
+            print("  In Mythic+/PvP: YES - Tattle is off in PvP")
+        elseif content == "unknown" then
+            print("  In Mythic+/PvP: UNKNOWN - no detector answered; running on the fallback, /tattle probe shows what each said")
+        else
+            print("  In Mythic+/PvP: NO")
+        end
         print("  Debug:",   TattleDB.debug and "ON" or "OFF")
         print("Modules:")
         -- moduleOrder, not pairs(): a string-keyed table has no defined order, so
