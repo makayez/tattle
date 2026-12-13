@@ -294,12 +294,24 @@ end
 -- "Is this name in nameSet?" - true/false when answered, nil when the client
 -- refused, which is neither yes nor no.
 --
--- A string is tried as a key first, under pcall, because on a client that is not
--- restricted that is the whole answer and it costs one index. A secret string is a
--- refusal rather than a miss; a value that is not a string at all is not a key this
--- addon may use either way. Both end at the same place: ask the client.
+-- A plain value of a keyable type is tried as a key first, under pcall, because on
+-- a client that is not restricted that is the whole answer and it costs one index.
+-- A secret value is a refusal rather than a miss; a value that is not a key at all
+-- is not one this addon may use either way. Both end at the same place: ask the
+-- client.
+--
+-- Numbers are keys as well as strings, and the caller that needs them is
+-- Modules/CastSpells.lua: Rescue's passenger-side half is identified by its spell
+-- ID, and a spell ID is a plain number in the open world and a secret value in
+-- restricted content - the same two worlds this matcher already serves. The type
+-- gate is also what keeps the harness's stand-in for a secret (a table, which a
+-- stub index would answer as a plain miss rather than the refusal a real client
+-- raises) out of the index path: on the harness a secret reports a type the gate
+-- does not take, so it goes straight to the client's comparison API, and on a real
+-- client a secret reports its underlying type, takes the gate, and raises into the
+-- pcall - which is the refusal this function was written to keep apart from a miss.
 local function NameMatches(nameSet, name)
-    if type(name) == "string" then
+    if type(name) == "string" or type(name) == "number" then
         local ok, hit = pcall(LookupInNameSet, nameSet, name)
         if ok then return hit == true end
     end

@@ -30,6 +30,13 @@ local GRIP_EVENTS = {
 local function MakeGripModule(spec)
     local MODULE_ID    = spec.id
     local names        = {}   -- spell names, filled at initialize
+    -- Spell IDs whose cast events name the *passenger* rather than the caster
+    -- (see IsPassengerSideHalf below). From the spec, not user-editable: these
+    -- are signals about whom an event is about, not casts to watch.
+    local passengerSideIDSet = {}
+    for _, id in ipairs(spec.passengerSideIDs or {}) do
+        passengerSideIDSet[id] = true
+    end
     local isOurCast            -- matcher built at initialize
     -- unitToken -> { armedAt = ..., alerted = ... }, for a START awaiting its
     -- outcome. Not just a timestamp any more: `alerted` is how the outcome of that
@@ -60,6 +67,28 @@ local function MakeGripModule(spec)
         return Tattle.AuraCarriers(names, "HELPFUL", casterToken)
     end
 
+    -- Rescue's flight is two spells: the Evoker casts 370666, and the grabbed
+    -- player's client fires the passenger-side helper 370667 -- as a cast event
+    -- naming the *passenger* as its caster. This module matches its spells by
+    -- name, and both halves are named "Rescue", so the name filter cannot tell
+    -- them apart, and the half that names the wrong caster has to be identified
+    -- by its ID and dropped. Reporting it accused the person who was grabbed of
+    -- casting the grab on their rescuer: "you used Rescue on Pancakes", when
+    -- Pancakes was the one who flew. The Evoker's own 370666 event fires for the
+    -- same flight on the same client and carries the real story, so dropping
+    -- this half costs nothing the other half does not already say.
+    --
+    -- The ID goes through the core's safe matcher, because in restricted content
+    -- a spell ID arrives as a secret value and only the client may compare it.
+    -- A refusal there is not evidence of either half: the event goes on through
+    -- the normal path rather than being dropped on a question the client would
+    -- not answer, because the alternative is swallowing a real cast. (In
+    -- practice a refusal cannot reach this line: the core's own name match would
+    -- have dropped the event first, through the same API this matcher uses.)
+    local function IsPassengerSideHalf(spellID)
+        return Tattle.NameMatches(passengerSideIDSet, spellID) == true
+    end
+
     local function OnEvent(event, unitToken, castGUID, spellID, spellName)
         -- A guard, not the primary filter: the core has already dropped casts by
         -- anyone who is not one of your group's players. It stays because that
@@ -71,6 +100,15 @@ local function MakeGripModule(spec)
         local sourceName = Tattle.CasterLabel(unitToken)
 
         local action = spec.action
+
+        -- The passenger-side half of somebody else's grab: this event's caster
+        -- is the person who was picked up, and reporting it would accuse them
+        -- of casting the grab (see IsPassengerSideHalf). Dropped before it can
+        -- arm anything or speak.
+        if IsPassengerSideHalf(spellID) then
+            Tattle.DebugPrint(action, "passenger-side cast event, not reported as the passenger's own:", sourceName)
+            return
+        end
 
         -- Anything reaching this point is about a caster who was not fighting:
         -- the core dropped the rest (outOfCombat = "all").
@@ -245,8 +283,13 @@ MakeGripModule({
 -- (ability_evoker_flywithme), unlimited range, instant, 3 seconds, "Rescue --
 -- Being escorted to safety". The adjacent ID and matching duration make it the
 -- likely marker on the grabbed player, but Wowhead lists no link from 370666, so
--- treat it as a strong candidate rather than a confirmed one. Watching both is
--- harmless: matching is by spell name and the aura name is the same either way.
+-- treat it as a strong candidate rather than a confirmed one. Both IDs are
+-- watched, and both match by name - which is exactly why the passenger-side half
+-- needs its own rule: its cast event arrives naming the *grabbed player* as its
+-- caster, and reporting it accused the person who was grabbed of casting the grab
+-- on their rescuer. The ID identifies that half and the module drops it (see
+-- IsPassengerSideHalf in the factory above); the Evoker's own 370666 event
+-- carries the story for the same flight.
 --
 -- 264920 is also called "Rescued" but is an unrelated BfA-era spell, deliberately
 -- not watched.
@@ -258,6 +301,12 @@ MakeGripModule({
     description = "Alerts when an Evoker scoops a group member up with Rescue out of combat",
     shippedSpellIDs = {
         370666,
+        370667,
+    },
+    -- The flight's two halves. 370667's cast event names the grabbed player as
+    -- its caster, so it is watched for its name but never reported as a cast by
+    -- that player (see IsPassengerSideHalf).
+    passengerSideIDs = {
         370667,
     },
 })

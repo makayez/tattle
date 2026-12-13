@@ -2802,6 +2802,63 @@ check("Rescue names the passenger, not the Evoker who cast it",
     #sentMessages == 1 and messageContaining("Pancakes used Rescue on Donut!") ~= nil,
     sentMessages[1] and sentMessages[1].message)
 
+-- Rescue's flight is two spells: the Evoker's 370666 and the passenger-side
+-- helper 370667, which arrives as a cast event naming the *passenger* as its
+-- caster. Both are named "Rescue", so the name filter cannot tell them apart;
+-- the passenger-side half is identified by its ID and dropped, because
+-- reporting it accused the person who was grabbed of casting the grab on their
+-- rescuer.
+alertMode("rescue", "RAID")
+table.wipe(sentMessages)
+clearAuras()
+setAura("raid2", "Rescue", 370666)
+setAura("player", "Rescue", 370667)
+dispatch("UNIT_SPELLCAST_SUCCEEDED", "raid2", "guid-rescue-a", 370666)
+dispatch("UNIT_SPELLCAST_SUCCEEDED", "player", "guid-rescue-b", 370667)
+runTimers()
+check("a Rescue's passenger-side half is not reported as the passenger's own cast",
+    #sentMessages == 1 and messageContaining("Pancakes used Rescue on you!") ~= nil,
+    messageLog())
+
+-- The same half on its own, with the Evoker fighting: the Evoker's own event is
+-- combat-gated (a mid-fight grab is a raid tool doing its job), and the
+-- passenger-side event must not smuggle the alert back in through the grabbed
+-- player, whose combat state says nothing about the Evoker's.
+table.wipe(sentMessages)
+setCombatUnits("raid2")
+dispatch("UNIT_SPELLCAST_SUCCEEDED", "player", "guid-rescue-c", 370667)
+runTimers()
+setCombatUnits()
+check("a passenger-side Rescue alerts nothing, even when the Evoker was fighting",
+    #sentMessages == 0, messageLog())
+
+-- The same drop inside restricted content, where the event's spell ID arrives
+-- as a secret value: the client is the only side allowed to compare it, and the
+-- drop must cost nothing the strict checks would notice. You are the passenger
+-- here, reported under your own secret token.
+alertMode("rescue", "YELL")
+table.wipe(sentMessages)
+clearAuras()
+setAura("raid2", "Rescue", 370666)
+Secret.setContext(true)
+-- Globals, not locals: the harness's main chunk is at the 200-local floor, which is
+-- why the counters further down are globals too (see the note at the top of this file).
+secretRescueRefusals = Secret.refusals()
+secretRescueProblems = countProblems()
+secretRescueErrors = dispatch("UNIT_SPELLCAST_SUCCEEDED",
+    Secret.asSecret("player"), Secret.asSecret("guid-rescue-secret"), Secret.asSecret(370667))
+runTimers()
+Secret.setContext(false)
+check("a secret passenger-side Rescue is dropped without accusing the passenger",
+    #secretRescueErrors == 0 and #sentMessages == 0, messageLog())
+check("and dropping it asked the client nothing it was not allowed to answer",
+    Secret.refusals() == secretRescueRefusals,
+    "the client was asked to refuse " .. (Secret.refusals() - secretRescueRefusals) .. " more time(s)")
+check("and no problem was reported to do it",
+    countProblems() == secretRescueProblems,
+    "reported " .. (countProblems() - secretRescueProblems) .. " extra problem(s): " .. problemSummary())
+clearAuras()
+
 -- PRIVATE must not reach chat at all.
 alertMode("swapblaster", "PRIVATE")
 TattleDB.modules.swapblaster.alerts.console = true
